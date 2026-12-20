@@ -14,7 +14,9 @@ import com.andhook.app.core.frida.ScriptTemplates
 import com.andhook.app.core.frida.ServerManager
 import com.andhook.app.core.frida.SuManager
 import com.andhook.app.core.frida.TargetWatcher
+import com.andhook.app.core.hook.DexParser
 import com.andhook.app.core.hook.HookSource
+import com.andhook.app.core.hook.SmaliParser
 import com.andhook.app.core.mcp.Auth
 import com.andhook.app.core.mcp.McpRouter
 import com.andhook.app.core.mcp.McpServer
@@ -292,6 +294,11 @@ class HookFacade(private val context: Context) {
             since = a.long("since", 0L),
             limit = a.int("limit", 200),
         ).map { it.toMap() })
+
+        // ---- DEX browser & smali (M9) ---------------------------------------
+        "dexFiles" -> dexFiles(a.str("pkg"))
+        "dexParse" -> dexParse(a)
+        "smaliParse" -> smaliParse(a.str("text"))
 
         // ---- MCP control (M5) ----------------------------------------------
         "mcpStart" -> {
@@ -800,6 +807,111 @@ class HookFacade(private val context: Context) {
         val format = if (a.str("format", "json").lowercase() == "jsonl") "jsonl" else "json"
         val content = if (format == "jsonl") recordSink.exportJsonl(q) else recordSink.exportJson(q)
         return mapOf("ok" to true, "format" to format, "content" to content)
+    }
+
+    // ---- DEX browser & smali (M9) ------------------------------------------------
+
+    private fun apkPaths(pkg: String): List<String> {
+        requirePkg(pkg)
+        val info = try {
+            appContext.packageManager.getPackageInfo(pkg, 0)
+        } catch (t: Throwable) {
+            throw CoreException("APP_NOT_FOUND", "package not installed: $pkg")
+        }
+        val ai = info.applicationInfo ?: throw CoreException("APP_NOT_FOUND", "no applicationInfo for $pkg")
+        val out = ArrayList<String>()
+        ai.sourceDir?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        ai.splitSourceDirs?.filter { it.isNotBlank() && it !in out }?.let { out.addAll(it) }
+        return out
+    }
+
+    private fun dexFiles(pkg: String): Map<String, Any?> {
+        val apks = ArrayList<Map<String, Any?>>()
+        for (path in apkPaths(pkg)) {
+            val dexes = ArrayList<Map<String, Any?>>()
+            runCatching {
+                java.util.zip.ZipFile(path).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val e = entries.nextElement()
+                        if (!e.isDirectory && e.name.matches(Regex("classes\\d*\\.dex"))) {
+                            dexes.add(mapOf("name" to e.name, "size" to e.size))
+                        }
+                    }
+                }
+            }
+            dexes.sortBy { it["name"] as String }
+            apks.add(mapOf("path" to path, "name" to File(path).name, "dexes" to dexes))
+        }
+        return mapOf("pkg" to pkg, "apks" to apks)
+    }
+
+    private fun dexParse(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val apks = apkPaths(pkg)
+        val apk = a.str("apk").takeIf { it.isNotBlank() } ?: apks.firstOrNull()
+            ?: throw CoreException("APP_NOT_FOUND", "no apk for $pkg")
+        if (apk !in apks) throw CoreException("INVALID_ARGUMENT", "apk is not part of $pkg")
+        val file = a.str("file").takeIf { it.isNotBlank() } ?: "classes.dex"
+        if (!file.matches(Regex("classes\\d*\\.dex"))) throw CoreException("INVALID_ARGUMENT", "invalid dex name: $file")
+        val bytes = try {
+            java.util.zip.ZipFile(apk).use { zip ->
+                val e = zip.getEntry(file) ?: throw CoreException("DEX_NOT_FOUND", "$file not found in ${File(apk).name}")
+                zip.getInputStream(e).use { it.readBytes() }
+            }
+        } catch (e: CoreException) {
+            throw e
+        } catch (t: Throwable) {
+            throw CoreException("DEX_READ_FAILED", t.message ?: "failed to read $file")
+        }
+        val dex = try {
+            DexParser.parse(bytes)
+        } catch (t: Throwable) {
+            throw CoreException("DEX_PARSE_FAILED", t.message ?: "invalid dex file")
+        }
+        val query = a.str("query").trim().lowercase()
+        val limit = a.int("limit", 100).coerceIn(1, 300)
+        val filtered = if (query.isEmpty()) dex.classes else dex.classes.filter {
+            it.javaName.lowercase().contains(query) || it.descriptor.lowercase().contains(query)
+        }
+        val page = filtered.take(limit)
+        val classes = page.map { c ->
+            mapOf(
+                "descriptor" to c.descriptor,
+                "javaName" to c.javaName,
+                "simpleName" to c.simpleName,
+                "packageName" to c.packageName,
+                "superclass" to c.superclass,
+                "accessFlags" to c.accessFlags,
+                "isInterface" to c.isInterface,
+                "methodCount" to c.methods.size,
+                "fieldCount" to c.fields.size,
+                "methods" to c.methods.map { m ->
+                    mapOf("name" to m.name, "descriptor" to m.descriptor, "accessFlags" to m.accessFlags, "static" to ((m.accessFlags and 0x8) != 0))
+                },
+                "fields" to c.fields.map { f ->
+                    mapOf("name" to f.name, "descriptor" to f.descriptor, "accessFlags" to f.accessFlags, "static" to ((f.accessFlags and 0x8) != 0))
+                },
+            )
+        }
+        return mapOf(
+            "ok" to true,
+            "pkg" to pkg,
+            "apk" to apk,
+            "file" to file,
+            "totalClasses" to dex.classes.size,
+            "totalMethods" to dex.methodCount,
+            "matched" to filtered.size,
+            "returned" to page.size,
+            "truncated" to (filtered.size > page.size),
+            "classes" to classes,
+        )
+    }
+
+    private fun smaliParse(text: String): Map<String, Any?> {
+        val hook = SmaliParser.parse(text)
+            ?: throw CoreException("SMALI_INVALID", "无法从文本中解析出类/方法/字段引用", "示例：Lcom/demo/A;->check(Ljava/lang/String;)Z 或 Lcom/demo/A;->count:I")
+        return mapOf("ok" to true, "hook" to hook.toJson().toMap())
     }
 
     // ---- network capture helpers (M9) ----------------------------------------------
