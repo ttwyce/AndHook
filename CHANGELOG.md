@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
+
+## [0.2.0] — 2026-12-21
+
+First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
+
+### Added
+
+- **Project skeleton (M0)** — Flutter app (`com.andhook.app`, minSdk 26 / target/compileSdk 36, arm64-v8a), Riverpod + go_router 4-tab shell, theme + i18n, `CoreBridge` MethodChannel with event stream, foreground `HookCoreService`, `MainActivity` plugin wiring.
+- **Injection sources (M1)** — `FridaNative`/`FridaEngine` JNI bridge to frida-core 17.32.1 (`frida_jni.c`, CMake static link), `ServerManager` external connection (default `127.0.0.1:8848`) and embedded frida-server (asset → `/data/local/tmp/andhook`, `su` + `xz`, watchdog, stop), `FridaCompat` version check, `SuManager`/`RootCommands` whitelist.
+- **Target injection (M2)** — `AppRepository` installed-app listing, `TargetWatcher` `/proc` polling with auto-attach, attach/detach/relaunch, per-app fuse circuit breaker, global enable switch.
+- **Script repository (M3)** — `ScriptManager` CRUD under `scripts/<pkg>/`, templates (empty / Java hook / native hook / SSL pinning), `java_bridge.js` prelude, generated `__generated__.js`, hot reload, script logs.
+- **Records (M4)** — `RecordSink` SQLite (`records/andhook.db`) with ring-buffer caps, filters, cursor pagination, stats, JSON/JSONL export, logs table.
+- **MCP control plane (M5)** — built-in streamable-http `McpServer` (`127.0.0.1:18082/mcp`, `/health`, DELETE, OPTIONS), Bearer 48-hex auth (constant-time) + failure rate-limit, 1 MB body cap, JSON-RPC 2.0 router (protocol `2025-03-26`, compat `2025-06-18` / `2024-11-05`), 49 tools across server/app/script/hook/extension/record/net/config/diag, `confirm:true` guard, bounded deletes.
+- **HookConfig (M6)** — 12-field model, 11 modes, `ValueSyntax`, `SmaliParser`, `JsGenerator`, `HookSource`, facade hook CRUD + `hookExportJs`, full hook editor page.
+- **Extensions (M7)** — `ExtensionCatalog` metadata, `ExtensionJs` generator for the v0.2 subset (base64, messageDigest, hmac, cipher, record dialogs/signature/toast, guise sign, clipboard filter, exit config, file monitor, VPN detect, ADB block), extension API + editor UI.
+- **Persistence (M8)** — `BootReceiver`, autostart, auto re-attach, fuse persistence, config store.
+- **Tooling (M9)** — pure-Kotlin `DexParser` + DEX browser page, `SmaliParser` + smali page, `NetCaptureJs` (OkHttp/HttpURLConnection/URL) + `net_*` tools, config import/export, diagnostics, device info.
+- **Release engineering (M10)** — `scripts/fetch_frida.sh` (pinned SHA-256 downloads, cached), GitHub Actions `ci.yml` and `release.yml`, `docs/MCP.md`, refreshed README, changelog.
+- **Tests** — 95 Kotlin JVM tests and 16 Flutter tests.
+
+## [0.1.0] — 2026-12-20
+
+- Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
+
+[0.2.0]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.0
