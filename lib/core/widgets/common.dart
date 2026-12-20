@@ -4,6 +4,61 @@ import 'package:flutter/services.dart';
 
 import 'package:material_ui/material_ui.dart';
 
+
+/// Installed-app icon decoded from base64 PNG, with a letter fallback.
+class AppIcon extends StatelessWidget {
+  const AppIcon({
+    super.key,
+    required this.icon,
+    required this.label,
+    this.size = 40,
+  });
+
+  final String icon;
+  final String label;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = label.trim();
+    final fallback = Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: scheme.primaryContainer,
+        borderRadius: BorderRadius.circular(size * 0.24),
+      ),
+      child: Text(
+        text.isNotEmpty ? text.substring(0, 1).toUpperCase() : '?',
+        style: TextStyle(
+          fontWeight: FontWeight.w700,
+          fontSize: size * 0.42,
+          color: scheme.onPrimaryContainer,
+        ),
+      ),
+    );
+    if (icon.isEmpty) return fallback;
+    try {
+      final bytes = base64Decode(icon);
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(size * 0.24),
+        child: Image.memory(
+          bytes,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          errorBuilder: (_, _, _) => fallback,
+        ),
+      );
+    } catch (_) {
+      return fallback;
+    }
+  }
+}
+
 class EmptyState extends StatelessWidget {
   const EmptyState({
     super.key,

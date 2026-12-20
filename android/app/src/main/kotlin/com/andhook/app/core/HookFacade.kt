@@ -113,8 +113,8 @@ class HookFacade(private val context: Context) {
     fun start() {
         engineLog.pruneOldFiles()
         engineLog.info("HookFacade started (injectMode=${settings.injectMode}, endpoint=${serverManager.currentAddress()})")
-        emitStatus()
-        // Connect asynchronously so Service.onCreate / main thread never blocks on frida.
+        // Everything including the first status snapshot runs off the main thread: statusMap()
+        // performs root detection (su) and embedded-server checks that can take seconds.
         executor.execute {
             runCatching {
                 if (settings.injectMode == "embedded") serverManager.refreshEmbedded(force = true)
@@ -172,6 +172,11 @@ class HookFacade(private val context: Context) {
         "getSettings" -> settings.toJson().toMap()
         "setSettings" -> applySettings(a.obj("settings") ?: JSONObject())
         "ping" -> mapOf("ok" to true, "time" to System.currentTimeMillis())
+        "refreshRoot", "checkRoot" -> {
+            val r = su.rootStatus(force = true)
+            emitStatus()
+            mapOf("ok" to true, "root" to r.toMap())
+        }
 
         // ---- injection source (M1) --------------------------------------
         "setInjectMode" -> setInjectMode(a)
@@ -410,6 +415,7 @@ class HookFacade(private val context: Context) {
                 mapOf(
                     "pkg" to app.pkg,
                     "label" to app.label,
+                    "icon" to app.icon,
                     "system" to app.system,
                     "versionName" to app.versionName,
                     "uid" to app.uid,
@@ -435,6 +441,7 @@ class HookFacade(private val context: Context) {
                 mapOf(
                     "pkg" to cfg.pkg,
                     "label" to cfg.appName.ifBlank { cfg.pkg },
+                    "icon" to "",
                     "system" to false,
                     "versionName" to "",
                     "uid" to 0,
@@ -464,6 +471,7 @@ class HookFacade(private val context: Context) {
         return mapOf(
             "pkg" to pkg,
             "label" to cfg.appName.ifBlank { label.ifBlank { pkg } },
+            "icon" to appRepo.iconOf(pkg),
             "installed" to installed,
             "config" to cfg.toJson().toMap(),
             "runtime" to runtime.runtimeMap(pkg),
@@ -1063,9 +1071,12 @@ class HookFacade(private val context: Context) {
                 items.add(mapOf("name" to "clientVersion", "ok" to info.clientVersion.isNotBlank(), "detail" to info.clientVersion))
             }
             "su" -> {
-                val root = su.isRootAvailable()
+                val st = su.rootStatus(force = true)
+                val root = st.active
                 val id = if (root) runCatching { su.run(RootCommands.id(), timeoutSec = 5) }.getOrNull() else null
-                items.add(mapOf("name" to "root", "ok" to root, "detail" to if (root) "su available" else "su not available"))
+                val detail = if (root) listOf("su available", st.manager).filter { it.isNotBlank() }.joinToString(" · ")
+                    else listOf("su not available", st.reason).filter { it.isNotBlank() }.joinToString(" · ")
+                items.add(mapOf("name" to "root", "ok" to root, "detail" to detail))
                 items.add(mapOf("name" to "uid", "ok" to (id?.ok == true), "detail" to (id?.output?.trim()?.take(80) ?: "")))
             }
             "frida_version" -> {
@@ -1103,6 +1114,7 @@ class HookFacade(private val context: Context) {
         val pkgInfo = runCatching {
             appContext.packageManager.getPackageInfo(appContext.packageName, 0)
         }.getOrNull()
+        val rootStatus = runCatching { su.rootStatus() }.getOrNull()
         return mapOf(
             "ok" to true,
             "manufacturer" to android.os.Build.MANUFACTURER,
@@ -1114,7 +1126,9 @@ class HookFacade(private val context: Context) {
             "abis" to android.os.Build.SUPPORTED_ABIS.toList(),
             "primaryAbi" to (android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: ""),
             "supported" to (android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a")),
-            "root" to runCatching { su.isRootAvailable() }.getOrDefault(false),
+            "root" to (rootStatus?.active == true),
+            "rootManager" to (rootStatus?.manager ?: ""),
+            "rootReason" to (rootStatus?.reason ?: ""),
             "fridaVersion" to runCatching { engine.clientVersion() }.getOrDefault(""),
             "appVersionName" to (pkgInfo?.versionName ?: ""),
             "appVersionCode" to (if (android.os.Build.VERSION.SDK_INT >= 28) pkgInfo?.longVersionCode ?: 0L else (pkgInfo?.versionCode ?: 0).toLong()),
@@ -1151,6 +1165,9 @@ class HookFacade(private val context: Context) {
 
     fun statusMap(): Map<String, Any?> = mapOf(
         "injectMode" to serverManager.serverInfo.mode,
+        "root" to runCatching { su.rootStatus().toMap() }.getOrElse {
+            mapOf("active" to false, "suPresent" to false, "manager" to "", "reason" to it.message, "checkedAt" to 0L)
+        },
         "server" to serverManager.serverMap(),
         "embedded" to serverManager.embeddedMap(),
         "mcp" to mcpStatusMap(),

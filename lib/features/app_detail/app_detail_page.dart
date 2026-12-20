@@ -324,11 +324,19 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
       length: 5,
       child: Scaffold(
         appBar: AppBar(
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          title: Row(
             children: [
-              Text(label, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17)),
-              Text(pkg, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.normal)),
+              AppIcon(icon: '${_detail['icon'] ?? ''}', label: label, size: 34),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17)),
+                    Text(pkg, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.normal)),
+                  ],
+                ),
+              ),
             ],
           ),
           actions: [

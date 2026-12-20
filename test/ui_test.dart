@@ -26,6 +26,7 @@ class _FakeBridge implements CoreBridge {
       case 'getStatus':
         return {
           'injectMode': 'external',
+          'root': {'active': true, 'suPresent': true, 'manager': 'Magisk', 'reason': '已获得 root 授权', 'checkedAt': 1},
           'server': {'connected': true, 'version': '17.32.1', 'host': '127.0.0.1', 'port': 8848},
           'embedded': {'running': false, 'pid': 0, 'port': 27042},
           'mcp': {'running': true, 'port': 18082, 'lan': false, 'toolCount': 49, 'tokenFingerprint': 'abcdef012345', 'requests': 3},
@@ -112,6 +113,7 @@ void main() {
     expect(find.text('Other Two'), findsOneWidget);
     expect(find.textContaining('com.demo.one'), findsOneWidget);
     expect(find.textContaining('frida 17.32.1'), findsOneWidget);
+    expect(find.textContaining('Root 已激活 · Magisk'), findsOneWidget);
     expect(find.byType(Switch), findsNWidgets(2));
     expect(find.textContaining('pid 4321'), findsOneWidget);
     expect(find.text('已熔断'), findsWidgets);

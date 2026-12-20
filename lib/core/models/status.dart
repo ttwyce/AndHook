@@ -113,9 +113,34 @@ class McpInfo {
       );
 }
 
+class RootInfo {
+  const RootInfo({
+    this.active = false,
+    this.suPresent = false,
+    this.manager = '',
+    this.reason = '',
+    this.checkedAt = 0,
+  });
+
+  final bool active;
+  final bool suPresent;
+  final String manager;
+  final String reason;
+  final int checkedAt;
+
+  factory RootInfo.fromJson(Map<String, dynamic> j) => RootInfo(
+        active: j['active'] == true,
+        suPresent: j['suPresent'] == true,
+        manager: _s(j['manager']),
+        reason: _s(j['reason']),
+        checkedAt: j['checkedAt'] is int ? j['checkedAt'] as int : 0,
+      );
+}
+
 class EngineStatus {
   const EngineStatus({
     this.injectMode = 'external',
+    this.root = const RootInfo(),
     this.server = const ServerInfo(),
     this.embedded = const EmbeddedInfo(),
     this.mcp = const McpInfo(),
@@ -125,6 +150,7 @@ class EngineStatus {
   });
 
   final String injectMode;
+  final RootInfo root;
   final ServerInfo server;
   final EmbeddedInfo embedded;
   final McpInfo mcp;
@@ -134,6 +160,9 @@ class EngineStatus {
 
   factory EngineStatus.fromJson(Map<String, dynamic> j) => EngineStatus(
         injectMode: _s(j['injectMode'], 'external'),
+        root: j['root'] is Map
+            ? RootInfo.fromJson(Map<String, dynamic>.from(j['root'] as Map))
+            : const RootInfo(),
         server: j['server'] is Map
             ? ServerInfo.fromJson(Map<String, dynamic>.from(j['server'] as Map))
             : const ServerInfo(),
@@ -160,6 +189,7 @@ class InstalledApp {
   const InstalledApp({
     required this.pkg,
     required this.label,
+    this.icon = '',
     this.versionName = '',
     this.versionCode = 0,
     this.targetSdk = 0,
@@ -177,6 +207,7 @@ class InstalledApp {
 
   final String pkg;
   final String label;
+  final String icon;
   final String versionName;
   final int versionCode;
   final int targetSdk;
@@ -194,6 +225,7 @@ class InstalledApp {
   factory InstalledApp.fromJson(Map<String, dynamic> j) => InstalledApp(
         pkg: _s(j['pkg']),
         label: _s(j['label']),
+        icon: _s(j['icon']),
         versionName: _s(j['versionName']),
         versionCode: j['versionCode'] is int ? j['versionCode'] as int : 0,
         targetSdk: j['targetSdk'] is int ? j['targetSdk'] as int : 0,

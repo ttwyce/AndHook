@@ -9,14 +9,16 @@ void main() {
       expect(s.host, '127.0.0.1');
       expect(s.port, 8848);
       expect(s.embeddedPort, 27042);
-      expect(s.autostart, isTrue);
-      expect(s.autoAttach, isTrue);
+      expect(s.autostart, isFalse);
+      expect(s.autoAttach, isFalse);
+      expect(s.autoRelaunch, isFalse);
+      expect(s.autoAttachSubprocess, isFalse);
       expect(s.prelude, isTrue);
       expect(s.maxRecordsMb, 20);
-      expect(s.recordStack, isTrue);
-      expect(s.recordBase64, isTrue);
-      expect(s.recordHex, isTrue);
-      expect(s.mcpEnabled, isTrue);
+      expect(s.recordStack, isFalse);
+      expect(s.recordBase64, isFalse);
+      expect(s.recordHex, isFalse);
+      expect(s.mcpEnabled, isFalse);
       expect(s.mcpPort, 18082);
       expect(s.mcpLan, isFalse);
       expect(s.mcpToken, '');
@@ -108,6 +110,7 @@ void main() {
       final e = ExtensionConfig.defaults();
       expect(e.raw['all'], isFalse);
       expect(e.raw['recordSettings'], isA<Map>());
+      expect((e.raw['recordSettings'] as Map)['enable'], isFalse);
       expect(e.raw['blockDialog'], isA<Map>());
       expect(e.raw['guiseSign'], isA<Map>());
       expect(e.raw['filterClipboard'], isA<Map>());
@@ -169,13 +172,22 @@ void main() {
       expect(s.loaded, isTrue);
       final st = EngineStatus.fromJson({
         'injectMode': 'external',
+        'root': {'active': true, 'suPresent': true, 'manager': 'Magisk', 'reason': '已获得 root 授权', 'checkedAt': 123},
         'server': {'connected': true, 'version': '17.32.1'},
         'apps': [{'pkg': 'p', 'pid': 9, 'injected': true}],
       });
       expect(st.server.connected, isTrue);
       expect(st.server.host, '127.0.0.1');
+      expect(st.root.active, isTrue);
+      expect(st.root.manager, 'Magisk');
+      expect(st.root.suPresent, isTrue);
       expect(st.apps.single.pid, 9);
       expect(st.embedded.running, isFalse);
+      final app = InstalledApp.fromJson({'pkg': 'p', 'label': 'P', 'icon': 'AAAA'});
+      expect(app.icon, 'AAAA');
+      final st2 = EngineStatus.fromJson({});
+      expect(st2.root.active, isFalse);
+      expect(st2.root.reason, '');
     });
   });
 }

@@ -106,7 +106,7 @@ object ExtensionCatalog {
           "exitConfig": {"enable": false, "finish": false, "exit": false, "kill": false, "recordCrash": false},
           "fileMonitor": {"enable": false, "recordCreate": false, "recordDelete": false, "recordRead": false, "recordWrite": false, "recordAssets": false, "cacheSizeKb": 256},
           "hotFix": {"enable": false, "recordSuccessfulResults": false},
-          "recordSettings": {"enable": true, "enableStack": true, "enableBase64": true, "enableHex": true, "cacheSizeMb": 20, "maxRecordMb": 100}
+          "recordSettings": {"enable": false, "enableStack": true, "enableBase64": true, "enableHex": true, "cacheSizeMb": 20, "maxRecordMb": 100}
         }
     """.trimIndent()
 

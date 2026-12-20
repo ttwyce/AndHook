@@ -47,7 +47,7 @@ class ChannelValueTest {
         val switches = ((payload as Map<*, *>)["catalog"] as Map<*, *>)["switches"] as List<*>
         val recordSettings = switches.map { it as Map<*, *> }.first { it["key"] == "recordSettings" }
         assertTrue(recordSettings["value"] is Map<*, *>)
-        assertEquals(true, (recordSettings["value"] as Map<*, *>)["enable"])
+        assertEquals(false, (recordSettings["value"] as Map<*, *>)["enable"])
         // raw describe output should already be plain maps (fix at source as well)
         val rawSwitches = desc["switches"] as List<*>
         walk(rawSwitches)
