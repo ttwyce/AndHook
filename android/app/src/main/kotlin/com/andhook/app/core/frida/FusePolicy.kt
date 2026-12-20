@@ -7,7 +7,7 @@ package com.andhook.app.core.frida
  *  - manual recovery ([clear]) resets everything
  */
 class FusePolicy(
-    private val threshold: Int = 3,
+    var threshold: Int = 3,
     private val crashWindowMs: Long = 30_000L,
     private val crashLimit: Int = 2,
 ) {

@@ -1,0 +1,607 @@
+package com.andhook.app.core.frida
+
+import android.content.Context
+import android.content.Intent
+import com.andhook.app.core.ConfigStore
+import com.andhook.app.core.CoreException
+import com.andhook.app.core.EngineLog
+import com.andhook.app.core.EventBus
+import com.andhook.app.core.RecordSink
+import com.andhook.app.core.ScriptLog
+import com.andhook.app.core.model.AppConfig
+import com.andhook.app.core.model.Record
+import com.andhook.app.core.model.Settings
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * Owns the injection lifecycle per package (DESIGN §3.6, §6.2–§6.6):
+ *
+ *  - attach / detach / relaunch / clear fuse
+ *  - loads all enabled scripts (user scripts + generated hooks + prelude) into every session
+ *  - hot reload on script/hook changes without restarting the target
+ *  - routes frida script messages to [RecordSink] / [EngineLog] / [EventBus]
+ *  - circuit breaker ([FusePolicy]) + retry backoff bookkeeping
+ *
+ * Mutation methods run on the facade executor; native callbacks (message / detached)
+ * are marshalled onto it via [post] before touching state. Public readers are
+ * synchronized so the status map can be built from any thread.
+ */
+class RuntimeManager(
+    private val context: Context,
+    private val engine: FridaEngine,
+    private val server: ServerManager,
+    private val su: SuManager,
+    private val configStore: ConfigStore,
+    private val scriptManager: ScriptManager,
+    private val recordSink: RecordSink,
+    private val engineLog: EngineLog,
+    private val eventBus: EventBus,
+    val fuse: FusePolicy,
+    private val settingsProvider: () -> Settings,
+    private val generatedSource: (AppConfig) -> String,
+    private val post: (() -> Unit) -> Unit,
+    private val onStatusChanged: () -> Unit,
+) : FridaEngine.EventListener {
+
+    class SessionState(val pkg: String, val pid: Int, val sessionId: Long) {
+        val scripts = LinkedHashMap<String, Long>()
+    }
+
+    class AppRuntime(val pkg: String) {
+        val sessions = LinkedHashMap<Int, SessionState>()
+        var mainPid: Int = 0
+        var lastError: String = ""
+
+        val primary: SessionState? get() = sessions[mainPid] ?: sessions.values.firstOrNull()
+        val injected: Boolean get() = sessions.isNotEmpty()
+        val scriptCount: Int get() = primary?.scripts?.size ?: 0
+        val loadedScripts: List<String> get() = primary?.scripts?.keys?.toList() ?: emptyList()
+    }
+
+    data class ScriptRef(val pkg: String, val name: String, val pid: Int)
+
+    data class Bundle(val name: String, val source: String)
+
+    data class ProcEntry(val pid: Int, val name: String)
+
+    class Backoff(var failures: Int = 0, var nextAttemptAt: Long = 0L)
+
+    private val runtimes = HashMap<String, AppRuntime>()
+    private val scriptIndex = HashMap<Long, ScriptRef>()
+    private val sessionIndex = HashMap<Long, String>()
+    private val backoffs = HashMap<String, Backoff>()
+
+    /** Optional hook for network capture (M9): (pkg, pid, script, payload). */
+    @Volatile
+    var netSink: ((String, Int, String, JSONObject) -> Unit)? = null
+
+    init {
+        engine.addEventListener(this)
+    }
+
+    // ---- FridaEngine.EventListener (frida GLib thread) ----------------------
+
+    override fun onScriptMessage(scriptId: Long, message: String, data: ByteArray?) {
+        post { handleScriptMessage(scriptId, message, data) }
+    }
+
+    override fun onSessionDetached(sessionId: Long, reason: Int, crashJson: String) {
+        post { handleSessionDetached(sessionId, reason, crashJson) }
+    }
+
+    // ---- message routing ---------------------------------------------------
+
+    private fun handleScriptMessage(scriptId: Long, message: String, data: ByteArray?) {
+        val ref = scriptIndex[scriptId] ?: return
+        val parsed = ScriptLog.parse(message, data)
+        val now = System.currentTimeMillis()
+
+        parsed.log?.let { line ->
+            engineLog.log(line.level, line.message, ref.pkg, ref.name)
+            recordSink.insertLog(ref.pkg, ref.name, line.level, line.message, now)
+            eventBus.emit(
+                "log",
+                mapOf(
+                    "pkg" to ref.pkg, "script" to ref.name, "level" to line.level,
+                    "payload" to line.message, "ts" to now,
+                ),
+            )
+        }
+        parsed.record?.let { rec ->
+            rec.pkg = ref.pkg
+            rec.pid = ref.pid
+            rec.script = ref.name
+            rec.time = now
+            if (rec.result.length > MAX_FIELD_CHARS) rec.result = rec.result.take(MAX_FIELD_CHARS) + "…"
+            if (rec.params.length > MAX_FIELD_CHARS) rec.params = rec.params.take(MAX_FIELD_CHARS) + "…"
+            if (rec.stack.length > MAX_FIELD_CHARS) rec.stack = rec.stack.take(MAX_FIELD_CHARS) + "…"
+            val saved = recordSink.insert(rec)
+            eventBus.emit("record", saved.toMap())
+        }
+        parsed.net?.let { net ->
+            netSink?.invoke(ref.pkg, ref.pid, ref.name, net)
+        }
+    }
+
+    private fun handleSessionDetached(sessionId: Long, reason: Int, crashJson: String) {
+        val pkg = sessionIndex.remove(sessionId) ?: return
+        val rt = runtimes[pkg] ?: return
+        val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId } ?: return
+        session.scripts.values.forEach { scriptIndex.remove(it) }
+        session.scripts.clear()
+        rt.sessions.remove(session.pid)
+        if (rt.mainPid == session.pid) rt.mainPid = rt.sessions.keys.firstOrNull() ?: 0
+        runCatching { engine.detach(sessionId) }
+
+        val crash = runCatching { JSONObject(crashJson).optString("crash", "") }.getOrDefault("")
+        val now = System.currentTimeMillis()
+        val reasonName = detachReasonName(reason)
+        engineLog.warn(
+            "session detached: $pkg pid=${session.pid} reason=$reasonName" + if (crash.isNotBlank()) " crash=$crash" else "",
+            pkg,
+        )
+        eventBus.emit(
+            "detached",
+            mapOf("pkg" to pkg, "pid" to session.pid, "reason" to reason, "reasonName" to reasonName, "crash" to crash),
+        )
+
+        if (reason == REASON_PROCESS_CRASHED || reason == REASON_DEVICE_LOST) {
+            val st = fuse.recordCrash(pkg, now, crash)
+            if (st.fused) {
+                rt.lastError = st.reason
+                engineLog.error("fuse triggered for $pkg: ${st.reason}", pkg)
+                eventBus.emit("fuse", mapOf("pkg" to pkg, "reason" to st.reason))
+            } else {
+                val cfg = configStore.getAppConfig(pkg)
+                if (settingsProvider().autoRelaunch && cfg?.enabled == true) {
+                    engineLog.info("auto relaunching $pkg after crash", pkg)
+                    runCatching { relaunchInternal(pkg) }.onFailure { engineLog.warn("auto relaunch failed: ${it.message}", pkg) }
+                }
+            }
+        }
+        if (rt.sessions.isEmpty()) {
+            rt.lastError = when (reason) {
+                REASON_PROCESS_CRASHED -> "目标进程崩溃" + if (crash.isNotBlank()) "：$crash" else ""
+                REASON_PROCESS_TERMINATED -> "目标进程已退出"
+                else -> reasonName
+            }
+        }
+        onStatusChanged()
+    }
+
+    // ---- attach / detach ---------------------------------------------------
+
+    @Synchronized
+    fun attach(pkg: String, reason: String = "manual"): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val fs = fuse.state(pkg)
+        if (fs.fused) {
+            throw CoreException("APP_FUSED", fs.reason.ifBlank { "应用已熔断" }, "请在应用详情页点击“恢复熔断”后再试")
+        }
+        val settings = settingsProvider()
+        val cfg = configStore.getAppConfig(pkg)
+        val deviceId = server.ensureConnected()
+        val includeSub = settings.autoAttachSubprocess && (cfg?.autoAttachSubprocess == true)
+        val procs = listProcesses()
+        val pids = ProcessMatch.match(procs.map { it.pid to it.name }, pkg, includeSub)
+        if (pids.isEmpty()) {
+            throw CoreException("APP_NOT_RUNNING", "$pkg 未在运行", "请先启动目标应用，或在详情页点击“重启应用”")
+        }
+        val rt = runtimes.getOrPut(pkg) { AppRuntime(pkg) }
+        var lastError: String? = null
+        var newSessions = 0
+        var frozenSkipped = 0
+
+        for (pid in pids) {
+            if (rt.sessions.containsKey(pid)) continue
+            if (isFrozen(pid)) {
+                frozenSkipped++
+                continue
+            }
+            var sessionId = -1L
+            try {
+                sessionId = engine.attach(deviceId, pid)
+                val session = SessionState(pkg, pid, sessionId)
+                rt.sessions[pid] = session
+                if (rt.mainPid == 0 || pid == pids.first()) rt.mainPid = pid
+                sessionIndex[sessionId] = pkg
+                val failures = loadScripts(rt, session, null)
+                if (failures > 0 && session.scripts.isEmpty() && hasBundles(pkg)) {
+                    throw CoreException("SCRIPT_LOAD_FAILED", "全部脚本加载失败", "查看记录中心的 ERROR 记录了解脚本报错")
+                }
+                newSessions++
+            } catch (t: Throwable) {
+                val msg = (t as? CoreException)?.message ?: t.message ?: "attach failed"
+                lastError = msg
+                if (sessionId >= 0) cleanupSession(rt, sessionId, detachNative = true)
+                engineLog.error("attach $pkg pid=$pid failed: $msg", pkg)
+                if (isFrozenError(msg)) {
+                    frozenSkipped++
+                    continue
+                }
+                val st = fuse.recordFailure(pkg, msg, System.currentTimeMillis())
+                if (st.fused) {
+                    rt.lastError = st.reason
+                    engineLog.error("fuse triggered for $pkg: ${st.reason}", pkg)
+                    eventBus.emit("fuse", mapOf("pkg" to pkg, "reason" to st.reason))
+                    break
+                }
+            }
+        }
+
+        if (newSessions > 0) {
+            fuse.recordSuccess(pkg)
+            backoffs.remove(pkg)
+            rt.lastError = ""
+            engineLog.info(
+                "attached $pkg pid=${rt.mainPid} (${rt.sessions.size} session(s), ${rt.scriptCount} script(s)) [$reason]",
+                pkg,
+            )
+        } else if (rt.sessions.isEmpty()) {
+            val msg = lastError ?: if (frozenSkipped > 0) "目标进程被系统冻结" else "attach failed"
+            rt.lastError = msg
+            if (frozenSkipped > 0 && lastError == null) {
+                scheduleBackoff(pkg)
+                throw CoreException("APP_FROZEN", msg, "目标进程处于冻结状态，请将其切到前台或重启应用")
+            }
+            scheduleBackoff(pkg)
+            if (fuse.isFused(pkg)) {
+                throw CoreException("APP_FUSED", fuse.state(pkg).reason, "请在应用详情页点击“恢复熔断”后再试")
+            }
+            throw CoreException("ATTACH_FAILED", msg, attachHint(msg))
+        }
+        onStatusChanged()
+        return runtimeMap(pkg)
+    }
+
+    @Synchronized
+    fun detach(pkg: String, reason: String = "manual"): Map<String, Any?> {
+        val rt = runtimes[pkg] ?: return mapOf("ok" to true, "pkg" to pkg, "detached" to false)
+        for (sid in rt.sessions.values.map { it.sessionId }.toList()) cleanupSession(rt, sid, detachNative = true)
+        runtimes.remove(pkg)
+        backoffs.remove(pkg)
+        engineLog.info("detached $pkg ($reason)", pkg)
+        onStatusChanged()
+        return mapOf("ok" to true, "pkg" to pkg, "detached" to true)
+    }
+
+    /** Watcher hook: a session whose pid vanished without a detach event. */
+    @Synchronized
+    fun pruneDeadSession(pkg: String, sessionId: Long, reason: String) {
+        val rt = runtimes[pkg] ?: return
+        val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId } ?: return
+        cleanupSession(rt, sessionId, detachNative = true)
+        engineLog.warn("pruned dead session: $pkg pid=${session.pid} ($reason)", pkg)
+        eventBus.emit(
+            "detached",
+            mapOf("pkg" to pkg, "pid" to session.pid, "reason" to REASON_PROCESS_TERMINATED, "reasonName" to "process_gone", "crash" to ""),
+        )
+        if (rt.sessions.isEmpty()) rt.lastError = "目标进程已退出"
+        onStatusChanged()
+    }
+
+    /** Called after the frida-server connection is re-established: old sessions are gone. */
+    @Synchronized
+    fun resetSessions(reason: String) {
+        for (rt in runtimes.values) {
+            for (sid in rt.sessions.values.map { it.sessionId }.toList()) {
+                sessionIndex.remove(sid)
+                val s = rt.sessions.values.firstOrNull { it.sessionId == sid }
+                s?.scripts?.values?.forEach { scriptIndex.remove(it) }
+                s?.scripts?.values?.forEach { runCatching { engine.destroyScript(it) } }
+                rt.sessions.remove(s?.pid)
+                runCatching { engine.detach(sid) }
+            }
+            rt.sessions.clear()
+            rt.mainPid = 0
+            if (reason.isNotBlank()) rt.lastError = reason
+        }
+        sessionIndex.clear()
+        scriptIndex.clear()
+        backoffs.clear()
+    }
+
+    private fun cleanupSession(rt: AppRuntime, sessionId: Long, detachNative: Boolean) {
+        sessionIndex.remove(sessionId)
+        val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId }
+        if (session == null) {
+            if (detachNative) runCatching { engine.detach(sessionId) }
+            return
+        }
+        for (sid in session.scripts.values) {
+            scriptIndex.remove(sid)
+            runCatching { engine.destroyScript(sid) }
+        }
+        session.scripts.clear()
+        rt.sessions.remove(session.pid)
+        if (rt.mainPid == session.pid) rt.mainPid = rt.sessions.keys.firstOrNull() ?: 0
+        if (detachNative) runCatching { engine.detach(sessionId) }
+    }
+
+    // ---- script loading / hot reload ----------------------------------------
+
+    private fun hasBundles(pkg: String): Boolean = buildBundles(pkg).isNotEmpty()
+
+    private fun buildBundles(pkg: String): List<Bundle> {
+        val settings = settingsProvider()
+        val out = ArrayList<Bundle>()
+        if (ScriptNames.validPkg(pkg)) {
+            scriptManager.bundles(pkg, settings.prelude).forEach { out.add(Bundle(it.name, it.source)) }
+        }
+        val cfg = configStore.getAppConfig(pkg)
+        if (cfg != null) {
+            val gen = runCatching { generatedSource(cfg) }.getOrNull().orEmpty()
+            if (gen.isNotBlank()) {
+                val prelude = if (settings.prelude) scriptManager.prelude() else ""
+                out.add(Bundle(ScriptNames.GENERATED, if (prelude.isNotEmpty()) prelude + "\n;\n" + gen else gen))
+            }
+        }
+        return out
+    }
+
+    /** Loads bundles into [session]; returns the number of failed scripts (each failure also emits an ERROR record). */
+    private fun loadScripts(rt: AppRuntime, session: SessionState, only: Collection<String>?): Int {
+        val bundles = buildBundles(rt.pkg).filter { only == null || it.name in only }
+        var failures = 0
+        for (b in bundles) {
+            session.scripts.remove(b.name)?.let { old ->
+                scriptIndex.remove(old)
+                runCatching { engine.destroyScript(old) }
+            }
+            try {
+                val sid = engine.loadScript(session.sessionId, b.source, b.name)
+                session.scripts[b.name] = sid
+                scriptIndex[sid] = ScriptRef(rt.pkg, b.name, session.pid)
+            } catch (t: Throwable) {
+                failures++
+                val msg = t.message ?: "script load failed"
+                engineLog.warn("script ${b.name} failed to load for ${rt.pkg}: $msg", rt.pkg, b.name)
+                val saved = recordSink.insert(
+                    Record(pkg = rt.pkg, pid = session.pid, type = "ERROR", subType = "load", script = b.name, result = msg)
+                )
+                eventBus.emit("record", saved.toMap())
+            }
+        }
+        // unload scripts that are no longer part of the bundle when doing a full reload
+        if (only == null) {
+            val wanted = bundles.map { it.name }.toSet()
+            for (name in session.scripts.keys.toList()) {
+                if (name !in wanted) {
+                    session.scripts.remove(name)?.let { old ->
+                        scriptIndex.remove(old)
+                        runCatching { engine.destroyScript(old) }
+                    }
+                }
+            }
+        }
+        return failures
+    }
+
+    /**
+     * Hot reload (DESIGN §6.3): re-creates the named scripts (or all when [names] is null)
+     * in every live session of [pkg]. No-op when the app is not attached.
+     */
+    @Synchronized
+    fun reloadScripts(pkg: String, names: Collection<String>?): Map<String, Any?> {
+        val rt = runtimes[pkg] ?: return mapOf("ok" to true, "pkg" to pkg, "reloaded" to 0, "failures" to 0, "attached" to false)
+        var failures = 0
+        var total = 0
+        for (session in rt.sessions.values.toList()) {
+            val expected = buildBundles(pkg).count { names == null || it.name in names }
+            failures += loadScripts(rt, session, names)
+            total += expected
+        }
+        engineLog.info("hot reload $pkg: scripts=${names?.joinToString(",") ?: "*"} failures=$failures", pkg)
+        onStatusChanged()
+        return mapOf(
+            "ok" to true, "pkg" to pkg, "reloaded" to (total - failures),
+            "failures" to failures, "attached" to true,
+        )
+    }
+
+    /** Removes a script (e.g. deleted/renamed away) from every live session without reloading others. */
+    @Synchronized
+    fun unloadScriptFromSessions(pkg: String, name: String) {
+        val rt = runtimes[pkg] ?: return
+        for (session in rt.sessions.values) {
+            session.scripts.remove(name)?.let { sid ->
+                scriptIndex.remove(sid)
+                runCatching { engine.destroyScript(sid) }
+            }
+        }
+        onStatusChanged()
+    }
+
+    // ---- relaunch -----------------------------------------------------------
+
+    @Synchronized
+    fun relaunch(pkg: String): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        detach(pkg, "relaunch")
+        relaunchInternal(pkg)
+        return mapOf("ok" to true, "pkg" to pkg)
+    }
+
+    private fun relaunchInternal(pkg: String) {
+        if (su.isRootAvailable()) {
+            su.run(RootCommands.forceStop(pkg), timeoutSec = 10)
+            runCatching { Thread.sleep(350) }
+            val r = su.run(RootCommands.launchApp(pkg), timeoutSec = 10)
+            if (r.ok) {
+                engineLog.info("relaunched $pkg via root shell", pkg)
+                return
+            }
+            engineLog.warn("root launch failed for $pkg: ${(r.output + r.error).take(200)}", pkg)
+        }
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?: throw CoreException("LAUNCH_FAILED", "cannot find a launcher activity for $pkg", "请在设备上手动启动该应用")
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(intent)
+        } catch (t: Throwable) {
+            throw CoreException("LAUNCH_FAILED", t.message ?: "launch failed", "无 root 时请手动切换到目标应用")
+        }
+    }
+
+    // ---- per-app config toggles ---------------------------------------------
+
+    @Synchronized
+    fun setAppEnabled(pkg: String, enabled: Boolean, label: String = ""): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val prev = configStore.getAppConfig(pkg) ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+        val next = prev.copy(enabled = enabled, appName = prev.appName.ifBlank { label.ifBlank { pkg } })
+        configStore.saveAppConfig(next)
+        if (!enabled) {
+            detach(pkg, "disabled")
+        } else {
+            backoffs.remove(pkg)
+        }
+        engineLog.info("app $pkg enabled=$enabled")
+        onStatusChanged()
+        return runtimeMap(pkg)
+    }
+
+    @Synchronized
+    fun setAppAutoAttach(pkg: String, autoAttach: Boolean, autoAttachSubprocess: Boolean? = null): Map<String, Any?> {
+        val prev = configStore.getAppConfig(pkg) ?: AppConfig(pkg = pkg, appName = pkg)
+        val next = prev.copy(
+            autoAttach = autoAttach,
+            autoAttachSubprocess = autoAttachSubprocess ?: prev.autoAttachSubprocess,
+        )
+        configStore.saveAppConfig(next)
+        onStatusChanged()
+        return runtimeMap(pkg)
+    }
+
+    @Synchronized
+    fun clearFuse(pkg: String): Map<String, Any?> {
+        fuse.clear(pkg)
+        runtimes[pkg]?.lastError = ""
+        backoffs.remove(pkg)
+        engineLog.info("fuse cleared for $pkg")
+        onStatusChanged()
+        return runtimeMap(pkg)
+    }
+
+    // ---- read side ------------------------------------------------------------
+
+    @Synchronized
+    fun getRuntime(pkg: String): AppRuntime? = runtimes[pkg]
+
+    @Synchronized
+    fun enabledAppConfigs(): List<AppConfig> = configStore.listAppConfigs().filter { it.enabled }
+
+    @Synchronized
+    fun backoffState(pkg: String): Backoff = backoffs[pkg] ?: Backoff()
+
+    private fun scheduleBackoff(pkg: String) {
+        val b = backoffs.getOrPut(pkg) { Backoff() }
+        b.failures += 1
+        val delays = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
+        val delay = delays[(b.failures - 1).coerceIn(0, delays.size - 1)]
+        b.nextAttemptAt = System.currentTimeMillis() + delay
+    }
+
+    @Synchronized
+    fun runtimeMap(pkg: String): Map<String, Any?> {
+        val rt = runtimes[pkg]
+        val fs = fuse.state(pkg)
+        return mapOf(
+            "pkg" to pkg,
+            "pid" to (rt?.mainPid ?: 0),
+            "injected" to (rt?.injected == true),
+            "scriptCount" to (rt?.scriptCount ?: 0),
+            "loadedScripts" to (rt?.loadedScripts ?: emptyList<String>()),
+            "fuse" to fs.fused,
+            "fuseReason" to fs.reason,
+            "lastError" to (rt?.lastError ?: ""),
+            "sessions" to (rt?.sessions?.values?.map {
+                mapOf("pid" to it.pid, "sessionId" to it.sessionId, "scripts" to it.scripts.keys.toList())
+            } ?: emptyList<Any>()),
+        )
+    }
+
+    @Synchronized
+    fun sessionPids(pkg: String): Set<Int> = runtimes[pkg]?.sessions?.keys?.toSet() ?: emptySet()
+
+    @Synchronized
+    fun runtimesMap(): List<Map<String, Any?>> {
+        val pkgs = LinkedHashSet<String>()
+        pkgs.addAll(runtimes.keys)
+        for ((pkg, st) in fuse.snapshot()) if (st.fused) pkgs.add(pkg)
+        configStore.listAppConfigs().filter { it.enabled }.forEach { pkgs.add(it.pkg) }
+        return pkgs.map { runtimeMap(it) }
+    }
+
+    @Synchronized
+    fun loadedScriptNames(pkg: String): Set<String> = runtimes[pkg]?.sessions?.values?.flatMap { it.scripts.keys }?.toSet() ?: emptySet()
+
+    // ---- process discovery ------------------------------------------------------
+
+    fun listProcesses(): List<ProcEntry> {
+        val fromProc = readProcProcesses()
+        // /proc of other processes may be restricted (hidepid); fall back to frida's process list.
+        if (fromProc.size > 2 && fromProc.any { it.pid != android.os.Process.myPid() }) return fromProc
+        val info = server.serverInfo
+        if (info.connected && info.deviceId >= 0) {
+            val fromFrida = runCatching {
+                engine.enumerateProcesses(info.deviceId).map { ProcEntry(it.pid, it.name) }
+            }.getOrNull()
+            if (!fromFrida.isNullOrEmpty()) return fromFrida
+        }
+        return fromProc
+    }
+
+    private fun readProcProcesses(): List<ProcEntry> {
+        val out = ArrayList<ProcEntry>()
+        val names = File("/proc").list() ?: return out
+        for (n in names) {
+            val pid = n.toIntOrNull() ?: continue
+            val bytes = runCatching { File("/proc/$n/cmdline").readBytes() }.getOrNull() ?: continue
+            if (bytes.isEmpty()) continue
+            val name = String(bytes, Charsets.UTF_8).substringBefore('\u0000').trim()
+            if (name.isNotEmpty()) out.add(ProcEntry(pid, name))
+        }
+        return out
+    }
+
+    /** Heuristic: stopped/traced processes are very likely frozen by the cgroup freezer. */
+    fun isFrozen(pid: Int): Boolean {
+        val stat = runCatching { File("/proc/$pid/stat").readText() }.getOrNull() ?: return false
+        val idx = stat.lastIndexOf(')')
+        if (idx < 0 || idx + 2 >= stat.length) return false
+        val state = stat[idx + 2]
+        return state == 'T' || state == 't'
+    }
+
+    private fun isFrozenError(message: String): Boolean {
+        val m = message.lowercase()
+        return m.contains("frozen") || m.contains("freezer")
+    }
+
+    private fun attachHint(msg: String): String = when {
+        isFrozenError(msg) -> "目标进程被系统冻结，请将其切到前台后重试"
+        msg.contains("not found", true) || msg.contains("no such process", true) -> "进程可能已退出，请重启应用后重试"
+        msg.contains("permission", true) -> "frida-server 权限不足，请检查注入源是否以 root 运行"
+        else -> "查看引擎日志与记录中心了解详情"
+    }
+
+    companion object {
+        const val MAX_FIELD_CHARS = 32 * 1024
+        const val REASON_APPLICATION_REQUESTED = 1
+        const val REASON_PROCESS_REPLACED = 2
+        const val REASON_PROCESS_TERMINATED = 3
+        const val REASON_PROCESS_CRASHED = 4
+        const val REASON_DEVICE_LOST = 5
+
+        fun detachReasonName(reason: Int): String = when (reason) {
+            REASON_APPLICATION_REQUESTED -> "application_requested"
+            REASON_PROCESS_REPLACED -> "process_replaced"
+            REASON_PROCESS_TERMINATED -> "process_terminated"
+            REASON_PROCESS_CRASHED -> "process_crashed"
+            REASON_DEVICE_LOST -> "device_lost"
+            else -> "unknown($reason)"
+        }
+    }
+}

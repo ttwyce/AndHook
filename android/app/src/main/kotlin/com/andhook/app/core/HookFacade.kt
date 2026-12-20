@@ -1,9 +1,19 @@
 package com.andhook.app.core
 
 import android.content.Context
+import com.andhook.app.core.frida.AppRepository
 import com.andhook.app.core.frida.FridaEngine
+import com.andhook.app.core.frida.FusePolicy
+import com.andhook.app.core.frida.ProcessMatch
+import com.andhook.app.core.frida.RuntimeManager
+import com.andhook.app.core.frida.ScriptManager
+import com.andhook.app.core.frida.ScriptNames
+import com.andhook.app.core.frida.ScriptTemplates
 import com.andhook.app.core.frida.ServerManager
 import com.andhook.app.core.frida.SuManager
+import com.andhook.app.core.frida.TargetWatcher
+import com.andhook.app.core.hook.HookSource
+import com.andhook.app.core.model.AppConfig
 import com.andhook.app.core.model.Settings
 import org.json.JSONObject
 import java.io.File
@@ -26,16 +36,48 @@ class HookFacade(private val context: Context) {
     val eventBus = EventBus()
     val engineLog = EngineLog(File(filesDir, "logs"))
 
+    @Volatile
+    var settings: Settings = configStore.loadSettings()
+
     val engine = FridaEngine { msg -> engineLog.info(msg) }
     val su = SuManager { msg -> engineLog.info(msg) }
     val serverManager = ServerManager(appContext, engine, su) { msg -> engineLog.info(msg) }
-
-    @Volatile
-    var settings: Settings = configStore.loadSettings()
+    val appRepo = AppRepository(appContext)
+    val scriptManager = ScriptManager(filesDir, appContext.assets)
+    val recordSink = RecordSink(appContext) { settings.maxRecordsMb.toLong() * 1024L * 1024L }
+    val fuse = FusePolicy(threshold = settings.fuseThreshold)
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "andhook-facade").apply { isDaemon = true }
     }
+
+    private val generatedSource: (AppConfig) -> String = { cfg -> HookSource.generate(cfg, settings) }
+
+    val runtime = RuntimeManager(
+        context = appContext,
+        engine = engine,
+        server = serverManager,
+        su = su,
+        configStore = configStore,
+        scriptManager = scriptManager,
+        recordSink = recordSink,
+        engineLog = engineLog,
+        eventBus = eventBus,
+        fuse = fuse,
+        settingsProvider = { settings },
+        generatedSource = generatedSource,
+        post = { r -> executor.execute(r) },
+        onStatusChanged = { emitStatus() },
+    )
+
+    val watcher = TargetWatcher(
+        runtime = runtime,
+        server = serverManager,
+        fuse = fuse,
+        settingsProvider = { settings },
+        post = { r -> executor.execute(r) },
+        log = { msg -> engineLog.warn(msg) },
+    )
 
     init {
         serverManager.configure(settings.injectMode, settings.host, settings.port, settings.embeddedPort)
@@ -51,13 +93,17 @@ class HookFacade(private val context: Context) {
                 if (settings.injectMode == "embedded") serverManager.refreshEmbedded(force = true)
                 if (settings.injectMode == "external" || serverManager.embedded.running) serverManager.reconnect()
             }
+            watcher.start()
             emitStatus()
         }
     }
 
     fun close() {
+        runCatching { watcher.stop() }
+        runCatching { runtime.resetSessions("service stopped") }
         runCatching { serverManager.stopEmbedded() }
         executor.shutdownNow()
+        runCatching { recordSink.close() }
         engineLog.info("HookFacade closed")
     }
 
@@ -88,25 +134,28 @@ class HookFacade(private val context: Context) {
 
         // ---- injection source (M1) --------------------------------------
         "setInjectMode" -> setInjectMode(a)
-        "testConnection" -> serverManager.testConnection(
-            a.str("host", settings.host),
-            a.int("port", settings.port),
-        )
+        "testConnection" -> serverManager.testConnection(a.str("host", settings.host), a.int("port", settings.port))
         "startEmbedded" -> {
-            serverManager.startEmbedded()
-            mapOf("ok" to true) + serverManager.embeddedMap()
+            val result = serverManager.startEmbedded()
+            runtime.resetSessions("")
+            emitStatus()
+            mapOf("ok" to true) + serverManager.embeddedMap() + mapOf("pid" to result.pid, "version" to result.version)
         }
         "stopEmbedded" -> {
+            runtime.resetSessions("内置 frida-server 已停止")
             serverManager.stopEmbedded()
+            emitStatus()
             mapOf("ok" to true) + serverManager.embeddedMap()
         }
         "startServer" -> {
             val ok = if (settings.injectMode == "embedded") {
                 serverManager.startEmbedded()
+                runtime.resetSessions("")
                 true
             } else {
                 serverManager.connectExternal(a.str("host", settings.host), a.int("port", settings.port))
             }
+            runtime.resetSessions(if (ok) "" else "frida-server 未连接")
             emitStatus()
             if (!ok) {
                 throw CoreException(
@@ -119,15 +168,81 @@ class HookFacade(private val context: Context) {
         }
         "stopServer" -> {
             serverManager.disconnect()
+            runtime.resetSessions("已断开与 frida-server 的连接")
             emitStatus()
             mapOf("ok" to true, "server" to serverManager.serverMap())
         }
-        "serverStatus" -> mapOf(
-            "server" to serverManager.serverMap(),
-            "embedded" to serverManager.embeddedMap(),
+        "serverStatus" -> mapOf("server" to serverManager.serverMap(), "embedded" to serverManager.embeddedMap())
+
+        // ---- apps (M2) --------------------------------------------------
+        "appList" -> mapOf("apps" to appListMaps(a.bool("includeSystem", false), a.int("limit", 500)))
+        "appGet" -> appGet(a.str("pkg"))
+        "appSetEnabled", "setAppEnabled" -> runtime.setAppEnabled(
+            a.str("pkg"), a.bool("enabled", false), appRepo.labelOf(a.str("pkg")),
         )
+        "appSetAutoAttach" -> runtime.setAppAutoAttach(
+            a.str("pkg"), a.bool("autoAttach", true),
+            if (a.has("autoAttachSubprocess")) a.bool("autoAttachSubprocess") else null,
+        )
+        "appAttach", "attach" -> runtime.attach(a.str("pkg"), "manual")
+        "appDetach", "detach" -> runtime.detach(a.str("pkg"), "manual")
+        "appRelaunch", "relaunch" -> runtime.relaunch(a.str("pkg"))
+        "appClearFuse" -> runtime.clearFuse(a.str("pkg"))
+        "appPid" -> appPid(a.str("pkg"))
+
+        // ---- scripts (M3) -----------------------------------------------
+        "listScripts" -> mapOf("pkg" to a.str("pkg"), "scripts" to scriptMaps(a.str("pkg")))
+        "scriptGet" -> scriptGet(a.str("pkg"), a.str("name"))
+        "saveScript", "scriptSave" -> saveScript(a.str("pkg"), a.str("name"), a.str("code"), if (a.has("enabled")) a.bool("enabled") else null)
+        "scriptImport" -> scriptImport(a)
+        "deleteScript", "scriptDelete" -> deleteScript(a.str("pkg"), a.str("name"))
+        "setScriptEnabled", "scriptEnable" -> setScriptEnabled(a.str("pkg"), a.str("name"), a.bool("enabled", true))
+        "renameScript", "scriptRename" -> renameScript(a.str("pkg"), a.str("oldName"), a.str("newName", a.str("name")))
+        "scriptReload" -> runtime.reloadScripts(a.str("pkg"), a.str("name").takeIf { it.isNotBlank() }?.let { listOf(it) })
+        "scriptTemplates" -> mapOf("templates" to ScriptTemplates.ALL.map { it.toMap() })
+        "scriptLogs" -> mapOf("items" to recordSink.queryLogs(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            script = a.str("script").takeIf { it.isNotBlank() },
+            level = a.str("level").takeIf { it.isNotBlank() },
+            since = a.long("since", 0L),
+            limit = a.int("limit", 200),
+        ))
+
+        // ---- records & logs (M4) ----------------------------------------
+        "getRecords" -> recordList(a)
+        "recordList" -> recordList(a)
+        "recordGet" -> recordSink.get(a.long("id", 0L))?.toMap()
+            ?: throw CoreException("NOT_FOUND", "record not found")
+        "recordStats" -> recordSink.stats(a.str("pkg").takeIf { it.isNotBlank() })
+        "recordSetState" -> recordSetState(a)
+        "recordMarkAllRead" -> mapOf("ok" to true, "updated" to recordSink.markAllRead(a.str("pkg").takeIf { it.isNotBlank() }))
+        "recordDelete" -> recordDelete(a)
+        "recordClear", "clearRecords" -> {
+            val pkg = a.str("pkg").takeIf { it.isNotBlank() }
+            val deleted = recordSink.clear(pkg)
+            if (pkg == null) recordSink.clearLogs()
+            mapOf("ok" to true, "deleted" to deleted)
+        }
+        "recordExport" -> recordExport(a)
+        "logList" -> mapOf("items" to recordSink.queryLogs(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            script = a.str("script").takeIf { it.isNotBlank() },
+            level = a.str("level").takeIf { it.isNotBlank() },
+            since = a.long("since", 0L),
+            limit = a.int("limit", 200),
+        ))
+        "clearLogs" -> mapOf("ok" to true, "deleted" to recordSink.clearLogs())
+        "getEngineLogs" -> mapOf("items" to engineLog.query(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            script = a.str("script").takeIf { it.isNotBlank() },
+            since = a.long("since", 0L),
+            limit = a.int("limit", 200),
+        ).map { it.toMap() })
+
         else -> throw CoreException("UNKNOWN_METHOD", "unknown method: $method")
     }
+
+    // ---- injection source helpers -------------------------------------------
 
     private fun setInjectMode(a: JSONObject): Map<String, Any?> {
         val patch = JSONObject()
@@ -151,6 +266,7 @@ class HookFacade(private val context: Context) {
         val next = Settings.fromJson(merged).normalized()
         if (next.mcpToken.isBlank()) next.mcpToken = prev.mcpToken
         settings = configStore.saveSettings(next)
+        fuse.threshold = next.fuseThreshold
         engineLog.info("settings updated")
         val endpointChanged = prev.injectMode != next.injectMode ||
             prev.host != next.host ||
@@ -159,6 +275,7 @@ class HookFacade(private val context: Context) {
         serverManager.configure(next.injectMode, next.host, next.port, next.embeddedPort)
         if (endpointChanged) {
             engineLog.info("inject source changed: mode=${next.injectMode}, endpoint=${serverManager.currentAddress()}")
+            runtime.resetSessions("注入源已切换")
             runCatching { if (next.injectMode == "embedded") serverManager.refreshEmbedded(force = true) }
             serverManager.reconnect()
         }
@@ -166,11 +283,276 @@ class HookFacade(private val context: Context) {
         return settings.toJson().toMap()
     }
 
-    fun emitStatus() {
-        eventBus.emit("status", statusMap())
+    // ---- app helpers ----------------------------------------------------------
+
+    private fun appListMaps(includeSystem: Boolean, limit: Int): List<Map<String, Any?>> {
+        val configs = configStore.listAppConfigs().associateBy { it.pkg }
+        val out = ArrayList<Map<String, Any?>>()
+        for (app in appRepo.listInstalled(includeSystem, limit)) {
+            val cfg = configs[app.pkg]
+            val rt = runtime.runtimeMap(app.pkg)
+            out.add(
+                mapOf(
+                    "pkg" to app.pkg,
+                    "label" to app.label,
+                    "system" to app.system,
+                    "versionName" to app.versionName,
+                    "uid" to app.uid,
+                    "enabled" to (cfg?.enabled == true),
+                    "autoAttach" to (cfg?.autoAttach ?: true),
+                    "autoAttachSubprocess" to (cfg?.autoAttachSubprocess ?: false),
+                    "injected" to rt["injected"],
+                    "pid" to rt["pid"],
+                    "scriptCount" to rt["scriptCount"],
+                    "fuse" to rt["fuse"],
+                    "fuseReason" to rt["fuseReason"],
+                    "lastError" to rt["lastError"],
+                )
+            )
+        }
+        // configured apps that are not installed anymore (or hidden) still need to show up
+        val known = out.map { it["pkg"] as String }.toSet()
+        for (cfg in configs.values) {
+            if (cfg.pkg in known) continue
+            val rt = runtime.runtimeMap(cfg.pkg)
+            out.add(
+                mapOf(
+                    "pkg" to cfg.pkg,
+                    "label" to cfg.appName.ifBlank { cfg.pkg },
+                    "system" to false,
+                    "versionName" to "",
+                    "uid" to 0,
+                    "enabled" to cfg.enabled,
+                    "autoAttach" to cfg.autoAttach,
+                    "autoAttachSubprocess" to cfg.autoAttachSubprocess,
+                    "injected" to rt["injected"],
+                    "pid" to rt["pid"],
+                    "scriptCount" to rt["scriptCount"],
+                    "fuse" to rt["fuse"],
+                    "fuseReason" to rt["fuseReason"],
+                    "lastError" to rt["lastError"],
+                    "missing" to true,
+                )
+            )
+        }
+        return out
     }
 
-    // ---- status pieces (extended by later milestones) ---------------------
+    private fun appGet(pkg: String): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val label = appRepo.labelOf(pkg)
+        val cfg = configStore.getAppConfig(pkg)
+            ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+        val installed = appRepo.isInstalled(pkg)
+        return mapOf(
+            "pkg" to pkg,
+            "label" to cfg.appName.ifBlank { label.ifBlank { pkg } },
+            "installed" to installed,
+            "config" to cfg.toJson().toMap(),
+            "runtime" to runtime.runtimeMap(pkg),
+            "scripts" to scriptMaps(pkg),
+        )
+    }
+
+    private fun appPid(pkg: String): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val procs = runtime.listProcesses().map { it.pid to it.name }
+        val pids = ProcessMatch.match(procs, pkg, includeSub = true)
+        return mapOf(
+            "pkg" to pkg,
+            "pids" to pids,
+            "mainPid" to (pids.firstOrNull() ?: 0),
+            "subPids" to pids.drop(1),
+            "attached" to runtime.sessionPids(pkg).toList(),
+        )
+    }
+
+    // ---- script helpers -------------------------------------------------------
+
+    private fun scriptMaps(pkg: String): List<Map<String, Any?>> {
+        if (!ScriptNames.validPkg(pkg)) return emptyList()
+        val loaded = runtime.loadedScriptNames(pkg)
+        val out = ArrayList<Map<String, Any?>>()
+        val cfg = configStore.getAppConfig(pkg)
+        val gen = if (cfg != null) runCatching { generatedSource(cfg) }.getOrDefault("") else ""
+        if (gen.isNotBlank()) {
+            out.add(
+                mapOf(
+                    "name" to ScriptNames.GENERATED,
+                    "enabled" to true,
+                    "size" to gen.length,
+                    "updatedAt" to (cfg?.updatedAt ?: 0L),
+                    "loaded" to (ScriptNames.GENERATED in loaded),
+                    "lastError" to "",
+                    "generated" to true,
+                )
+            )
+        }
+        for (s in scriptManager.list(pkg)) {
+            out.add(
+                mapOf(
+                    "name" to s.name,
+                    "enabled" to s.enabled,
+                    "size" to s.size,
+                    "updatedAt" to s.updatedAt,
+                    "loaded" to (s.name in loaded),
+                    "lastError" to "",
+                    "generated" to false,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun scriptGet(pkg: String, name: String): Map<String, Any?> {
+        if (name == ScriptNames.GENERATED) {
+            val cfg = configStore.getAppConfig(pkg) ?: throw CoreException("APP_NOT_CONFIGURED", "no app config for $pkg")
+            val gen = generatedSource(cfg)
+            return mapOf(
+                "name" to name, "code" to gen, "enabled" to true, "generated" to true,
+                "loaded" to (name in runtime.loadedScriptNames(pkg)),
+            )
+        }
+        val code = scriptManager.read(pkg, name) ?: throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
+        val enabled = scriptManager.list(pkg).firstOrNull { it.name == name }?.enabled ?: false
+        return mapOf(
+            "name" to name, "code" to code, "enabled" to enabled, "generated" to false,
+            "loaded" to (name in runtime.loadedScriptNames(pkg)),
+        )
+    }
+
+    private fun saveScript(pkg: String, rawName: String, code: String, enabled: Boolean?): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val saved = scriptManager.save(pkg, rawName, code, enabled)
+        val reload = runtime.reloadScripts(pkg, listOf(saved.name))
+        appRepo.labelOf(pkg).takeIf { it.isNotBlank() }?.let { label ->
+            val cfg = configStore.getAppConfig(pkg)
+            if (cfg == null || cfg.appName.isBlank()) {
+                configStore.saveAppConfig((cfg ?: AppConfig(pkg = pkg)).copy(appName = label))
+            }
+        }
+        return mapOf(
+            "ok" to true,
+            "script" to mapOf(
+                "name" to saved.name, "enabled" to saved.enabled, "size" to saved.size,
+                "updatedAt" to saved.updatedAt, "generated" to false,
+                "loaded" to (saved.name in runtime.loadedScriptNames(pkg)),
+            ),
+            "reload" to reload,
+        )
+    }
+
+    private fun scriptImport(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val code = a.str("code")
+        if (code.isBlank()) throw CoreException("EMPTY_CODE", "script code is empty")
+        var name = a.str("name")
+        if (name.isBlank()) name = a.str("fileName")
+        if (name.isBlank()) {
+            name = "imported_" + java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        }
+        return saveScript(pkg, name, code, if (a.has("enabled")) a.bool("enabled") else null)
+    }
+
+    private fun deleteScript(pkg: String, name: String): Map<String, Any?> {
+        if (name == ScriptNames.GENERATED) throw CoreException("READONLY", "generated script cannot be deleted")
+        val removed = scriptManager.delete(pkg, name)
+        if (!removed) throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
+        runtime.unloadScriptFromSessions(pkg, name)
+        return mapOf("ok" to true, "name" to name)
+    }
+
+    private fun setScriptEnabled(pkg: String, name: String, enabled: Boolean): Map<String, Any?> {
+        if (name == ScriptNames.GENERATED) throw CoreException("READONLY", "generated script is controlled by hook configs")
+        if (!scriptManager.setEnabled(pkg, name, enabled)) throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
+        val reload = if (enabled) {
+            runtime.reloadScripts(pkg, listOf(name))
+        } else {
+            runtime.unloadScriptFromSessions(pkg, name)
+            mapOf("ok" to true, "pkg" to pkg, "attached" to (runtime.getRuntime(pkg)?.injected == true))
+        }
+        return mapOf("ok" to true, "name" to name, "enabled" to enabled, "reload" to reload)
+    }
+
+    private fun renameScript(pkg: String, oldName: String, newName: String): Map<String, Any?> {
+        if (oldName == ScriptNames.GENERATED || newName == ScriptNames.GENERATED) {
+            throw CoreException("READONLY", "generated script cannot be renamed")
+        }
+        val renamed = scriptManager.rename(pkg, oldName, newName)
+        runtime.unloadScriptFromSessions(pkg, oldName)
+        val reload = runtime.reloadScripts(pkg, listOf(renamed.name))
+        return mapOf("ok" to true, "script" to mapOf("name" to renamed.name, "enabled" to renamed.enabled), "reload" to reload)
+    }
+
+    // ---- record helpers ---------------------------------------------------------
+
+    private fun recordList(a: JSONObject): Map<String, Any?> {
+        val q = RecordQuery.fromJson(a)
+        val items = recordSink.list(q).map { it.toMap() }
+        val total = recordSink.count(RecordQuery(
+            pkg = q.pkg, type = q.type, keyword = q.keyword, since = q.since, until = q.until,
+            marked = q.marked, script = q.script,
+        ))
+        val nextAfterId = if (items.size >= q.limit && items.isNotEmpty()) {
+            (items.last()["id"] as? Long) ?: 0L
+        } else null
+        return mapOf(
+            "items" to items,
+            "total" to total,
+            "limit" to q.limit,
+            "offset" to q.offset,
+            "nextAfterId" to nextAfterId,
+            "hasMore" to (items.size >= q.limit),
+        )
+    }
+
+    private fun recordSetState(a: JSONObject): Map<String, Any?> {
+        val ids = ArrayList<Long>()
+        a.optJSONArray("ids")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val v = arr.optLong(i, -1L)
+                if (v > 0) ids.add(v)
+            }
+        }
+        if (ids.isEmpty() && a.has("id")) {
+            val id = a.long("id", 0L)
+            if (id > 0) ids.add(id)
+        }
+        val marked = if (a.has("marked") && !a.isNull("marked")) a.bool("marked") else null
+        val read = if (a.has("read") && !a.isNull("read")) a.bool("read") else null
+        val updated = recordSink.setState(ids, marked, read)
+        return mapOf("ok" to true, "updated" to updated)
+    }
+
+    private fun recordDelete(a: JSONObject): Map<String, Any?> {
+        val ids = ArrayList<Long>()
+        a.optJSONArray("ids")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val v = arr.optLong(i, -1L)
+                if (v > 0) ids.add(v)
+            }
+        }
+        if (ids.isEmpty() && a.has("id")) {
+            val id = a.long("id", 0L)
+            if (id > 0) ids.add(id)
+        }
+        if (ids.isNotEmpty()) return mapOf("ok" to true, "deleted" to recordSink.delete(ids))
+        val deleted = recordSink.deleteWhere(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            type = a.str("type").takeIf { it.isNotBlank() },
+            before = if (a.has("before")) a.long("before", 0L) else null,
+        )
+        return mapOf("ok" to true, "deleted" to deleted)
+    }
+
+    private fun recordExport(a: JSONObject): Map<String, Any?> {
+        val q = RecordQuery.fromJson(a).copy(limit = 500, offset = 0)
+        val format = if (a.str("format", "json").lowercase() == "jsonl") "jsonl" else "json"
+        val content = if (format == "jsonl") recordSink.exportJsonl(q) else recordSink.exportJson(q)
+        return mapOf("ok" to true, "format" to format, "content" to content)
+    }
+
+    // ---- status ------------------------------------------------------------------
 
     private fun mcpStatusMap(): Map<String, Any?> = mapOf(
         "running" to false,
@@ -181,14 +563,16 @@ class HookFacade(private val context: Context) {
         "requests" to 0,
     )
 
-    private fun appsStatusList(): List<Any> = emptyList()
+    fun emitStatus() {
+        eventBus.emit("status", statusMap())
+    }
 
     fun statusMap(): Map<String, Any?> = mapOf(
         "injectMode" to serverManager.serverInfo.mode,
         "server" to serverManager.serverMap(),
         "embedded" to serverManager.embeddedMap(),
         "mcp" to mcpStatusMap(),
-        "apps" to appsStatusList(),
+        "apps" to runtime.runtimesMap(),
         "fridaVersion" to serverManager.serverInfo.clientVersion,
         "serviceRunning" to true,
     )
