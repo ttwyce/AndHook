@@ -69,7 +69,7 @@ jobs:
         run: flutter test
 
       - name: Build debug APK (compiles Kotlin + JNI)
-        run: flutter build apk --debug
+        run: flutter build apk --debug --target-platform android-arm64
 
       - name: Kotlin unit tests
         working-directory: android
