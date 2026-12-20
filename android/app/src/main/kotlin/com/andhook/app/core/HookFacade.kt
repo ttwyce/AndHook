@@ -15,6 +15,10 @@ import com.andhook.app.core.frida.ServerManager
 import com.andhook.app.core.frida.SuManager
 import com.andhook.app.core.frida.TargetWatcher
 import com.andhook.app.core.hook.HookSource
+import com.andhook.app.core.mcp.Auth
+import com.andhook.app.core.mcp.McpRouter
+import com.andhook.app.core.mcp.McpServer
+import com.andhook.app.core.mcp.McpTools
 import com.andhook.app.core.model.HookConfig
 import com.andhook.app.core.model.AppConfig
 import com.andhook.app.core.model.Settings
@@ -91,6 +95,14 @@ class HookFacade(private val context: Context) {
         log = { msg -> engineLog.warn(msg) },
     )
 
+    val mcpTools = McpTools(
+        call = { method, args -> dispatch(method, args) },
+        info = { mcpStatusMap() },
+        exportDir = File(filesDir, "exports"),
+    )
+    val mcpRouter = McpRouter(mcpTools, serverVersion = McpRouter.APP_VERSION, log = { msg -> engineLog.info(msg) })
+    val mcpServer = McpServer(mcpRouter, tokenProvider = { settings.mcpToken }, log = { msg -> engineLog.info(msg) })
+
     init {
         serverManager.configure(settings.injectMode, settings.host, settings.port, settings.embeddedPort)
         runtime.netSink = { pkg, pid, script, payload -> onNetEvent(pkg, pid, script, payload) }
@@ -107,11 +119,25 @@ class HookFacade(private val context: Context) {
                 if (settings.injectMode == "external" || serverManager.embedded.running) serverManager.reconnect()
             }
             watcher.start()
+            syncMcp()
             emitStatus()
         }
     }
 
+    /** Starts/stops/rebinds the MCP server to match the current settings (called on the facade executor). */
+    private fun syncMcp() {
+        if (settings.mcpEnabled) {
+            if (!mcpServer.isRunning || mcpServer.port != settings.mcpPort || mcpServer.lan != settings.mcpLan) {
+                runCatching { mcpServer.start(settings.mcpPort, settings.mcpLan) }
+                    .onFailure { engineLog.error("MCP start failed: ${it.message}") }
+            }
+        } else if (mcpServer.isRunning) {
+            mcpServer.stop()
+        }
+    }
+
     fun close() {
+        runCatching { mcpServer.stop() }
         runCatching { watcher.stop() }
         runCatching { runtime.resetSessions("service stopped") }
         runCatching { serverManager.stopEmbedded() }
@@ -267,6 +293,27 @@ class HookFacade(private val context: Context) {
             limit = a.int("limit", 200),
         ).map { it.toMap() })
 
+        // ---- MCP control (M5) ----------------------------------------------
+        "mcpStart" -> {
+            val patch = JSONObject().put("mcpEnabled", true)
+            if (a.has("port")) patch.put("mcpPort", a.int("port", settings.mcpPort))
+            if (a.has("lan")) patch.put("mcpLan", a.bool("lan", settings.mcpLan))
+            if (a.has("token") && a.str("token").isNotBlank()) patch.put("mcpToken", a.str("token"))
+            applySettings(patch)
+            mapOf("ok" to true, "mcp" to mcpStatusMap())
+        }
+        "mcpStop" -> {
+            applySettings(JSONObject().put("mcpEnabled", false))
+            mapOf("ok" to true, "mcp" to mcpStatusMap())
+        }
+        "mcpResetToken" -> {
+            configStore.resetToken()
+            settings = configStore.loadSettings()
+            emitStatus()
+            mapOf("ok" to true, "mcp" to mcpStatusMap(), "tokenFingerprint" to Auth.fingerprint(settings.mcpToken))
+        }
+        "mcpInfo" -> mcpStatusMap()
+
         // ---- network capture (M9) -----------------------------------------
         "netCaptureStart" -> netCaptureSet(a.str("pkg"), true)
         "netCaptureStop" -> netCaptureSet(a.str("pkg"), false)
@@ -339,6 +386,7 @@ class HookFacade(private val context: Context) {
             runCatching { if (next.injectMode == "embedded") serverManager.refreshEmbedded(force = true) }
             serverManager.reconnect()
         }
+        syncMcp()
         emitStatus()
         return settings.toJson().toMap()
     }
@@ -359,6 +407,7 @@ class HookFacade(private val context: Context) {
                     "versionName" to app.versionName,
                     "uid" to app.uid,
                     "enabled" to (cfg?.enabled == true),
+                    "configured" to (cfg != null),
                     "autoAttach" to (cfg?.autoAttach ?: true),
                     "autoAttachSubprocess" to (cfg?.autoAttachSubprocess ?: false),
                     "injected" to rt["injected"],
@@ -383,6 +432,7 @@ class HookFacade(private val context: Context) {
                     "versionName" to "",
                     "uid" to 0,
                     "enabled" to cfg.enabled,
+                    "configured" to true,
                     "autoAttach" to cfg.autoAttach,
                     "autoAttachSubprocess" to cfg.autoAttachSubprocess,
                     "injected" to rt["injected"],
@@ -746,7 +796,7 @@ class HookFacade(private val context: Context) {
     }
 
     private fun recordExport(a: JSONObject): Map<String, Any?> {
-        val q = RecordQuery.fromJson(a).copy(limit = 500, offset = 0)
+        val q = RecordQuery.fromJson(a).copy(limit = a.int("limit", 500).coerceIn(1, 5000), offset = 0)
         val format = if (a.str("format", "json").lowercase() == "jsonl") "jsonl" else "json"
         val content = if (format == "jsonl") recordSink.exportJsonl(q) else recordSink.exportJson(q)
         return mapOf("ok" to true, "format" to format, "content" to content)
@@ -956,13 +1006,21 @@ class HookFacade(private val context: Context) {
 
     // ---- status ------------------------------------------------------------------
 
-    private fun mcpStatusMap(): Map<String, Any?> = mapOf(
-        "running" to false,
-        "port" to settings.mcpPort,
+    internal fun mcpStatusMap(): Map<String, Any?> = mapOf(
+        "running" to mcpServer.isRunning,
+        "port" to if (mcpServer.isRunning) mcpServer.port else settings.mcpPort,
+        "configuredPort" to settings.mcpPort,
         "lan" to settings.mcpLan,
-        "toolCount" to 0,
-        "tokenFingerprint" to "",
-        "requests" to 0,
+        "enabled" to settings.mcpEnabled,
+        "toolCount" to mcpTools.count(),
+        "tokenFingerprint" to Auth.fingerprint(settings.mcpToken),
+        "requests" to mcpServer.requestCount,
+        "authFailures" to mcpServer.authFailureCount,
+        "version" to McpRouter.APP_VERSION,
+        "protocolVersion" to McpRouter.PROTOCOL_PREFERRED,
+        "supportedProtocols" to McpRouter.SUPPORTED_PROTOCOLS,
+        "url" to "http://${if (settings.mcpLan) "<device-ip>" else "127.0.0.1"}:${if (mcpServer.isRunning) mcpServer.port else settings.mcpPort}/mcp",
+        "endpoint" to "127.0.0.1:${if (mcpServer.isRunning) mcpServer.port else settings.mcpPort}",
     )
 
     fun emitStatus() {
