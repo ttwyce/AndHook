@@ -44,6 +44,8 @@ object RootCommands {
 
     fun ensureDir(): String = "mkdir -p $DIR && chmod 755 $DIR"
 
+    fun id(): String = "id"
+
     fun testExecutable(): String = "test -x $BIN_PATH"
 
     fun testFile(name: String): String = "test -f $DIR/${safeName(name)}"

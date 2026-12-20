@@ -99,6 +99,17 @@ class ExtensionJsTest {
         assertFalse(out.contains("PopupWindow"))
     }
 
+    @Test fun netCaptureIsOptionalPartOfHookSource() {
+        val cfg = com.andhook.app.core.model.AppConfig(pkg = "com.demo.app")
+        assertFalse(HookSource.generate(cfg, Settings(), netCapture = false).contains("AndHook network capture"))
+        val net = HookSource.generate(cfg, Settings(), netCapture = true)
+        assertTrue(net.contains("AndHook network capture"))
+        assertTrue(net.contains("okhttp3.Request\$Builder"))
+        assertTrue(net.contains("java.net.HttpURLConnection"))
+        assertFalse(net.contains("\\\$"))
+        java.io.File(System.getProperty("java.io.tmpdir") ?: "/tmp", "andhook_net_gen.js").writeText(NetCaptureJs.generate())
+    }
+
     @Test fun hookSourceCombinesHooksAndExtensions() {
         val cfg = com.andhook.app.core.model.AppConfig(pkg = "com.demo.app")
         val hooksOnly = HookSource.generate(cfg, Settings())

@@ -399,6 +399,21 @@ class RuntimeManager(
         )
     }
 
+    /** Unloads every script loaded in the live sessions of [pkg] (used when an app config is removed). */
+    @Synchronized
+    fun unloadAllFromSessions(pkg: String) {
+        val rt = runtimes[pkg] ?: return
+        for (session in rt.sessions.values) {
+            for (name in session.scripts.keys.toList()) {
+                session.scripts.remove(name)?.let { sid ->
+                    scriptIndex.remove(sid)
+                    runCatching { engine.destroyScript(sid) }
+                }
+            }
+        }
+        onStatusChanged()
+    }
+
     /** Removes a script (e.g. deleted/renamed away) from every live session without reloading others. */
     @Synchronized
     fun unloadScriptFromSessions(pkg: String, name: String) {

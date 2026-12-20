@@ -3,7 +3,9 @@ package com.andhook.app.core
 import android.content.Context
 import com.andhook.app.core.frida.AppRepository
 import com.andhook.app.core.frida.FridaEngine
+import com.andhook.app.core.frida.FridaCompat
 import com.andhook.app.core.frida.FusePolicy
+import com.andhook.app.core.frida.RootCommands
 import com.andhook.app.core.frida.ProcessMatch
 import com.andhook.app.core.frida.RuntimeManager
 import com.andhook.app.core.frida.ScriptManager
@@ -13,6 +15,7 @@ import com.andhook.app.core.frida.ServerManager
 import com.andhook.app.core.frida.SuManager
 import com.andhook.app.core.frida.TargetWatcher
 import com.andhook.app.core.hook.HookSource
+import com.andhook.app.core.model.HookConfig
 import com.andhook.app.core.model.AppConfig
 import com.andhook.app.core.model.Settings
 import org.json.JSONObject
@@ -22,6 +25,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The single entry point shared by the Flutter UI (via [CorePlugin]) and the
@@ -51,7 +55,15 @@ class HookFacade(private val context: Context) {
         Thread(r, "andhook-facade").apply { isDaemon = true }
     }
 
-    private val generatedSource: (AppConfig) -> String = { cfg -> HookSource.generate(cfg, settings) }
+    // ---- network capture store (M9) ------------------------------------------
+    private val netCapture = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val netEvents = java.util.Collections.synchronizedList(ArrayList<JSONObject>())
+    private val netBodies = java.util.Collections.synchronizedMap(HashMap<Long, String>())
+    private val netSeq = AtomicLong(0L)
+
+    private val generatedSource: (AppConfig) -> String = { cfg ->
+        HookSource.generate(cfg, settings, netCapture.contains(cfg.pkg))
+    }
 
     val runtime = RuntimeManager(
         context = appContext,
@@ -81,6 +93,7 @@ class HookFacade(private val context: Context) {
 
     init {
         serverManager.configure(settings.injectMode, settings.host, settings.port, settings.embeddedPort)
+        runtime.netSink = { pkg, pid, script, payload -> onNetEvent(pkg, pid, script, payload) }
     }
 
     fun start() {
@@ -253,6 +266,38 @@ class HookFacade(private val context: Context) {
             since = a.long("since", 0L),
             limit = a.int("limit", 200),
         ).map { it.toMap() })
+
+        // ---- network capture (M9) -----------------------------------------
+        "netCaptureStart" -> netCaptureSet(a.str("pkg"), true)
+        "netCaptureStop" -> netCaptureSet(a.str("pkg"), false)
+        "netCaptureStatus" -> mapOf(
+            "capturing" to (a.str("pkg").let { it.isNotBlank() && netCapture.contains(it) } || (a.str("pkg").isBlank() && netCapture.isNotEmpty())),
+            "packages" to synchronized(netCapture) { netCapture.toList() },
+        )
+        "netList" -> netList(a)
+        "netBody" -> netBody(a)
+        "netClear" -> {
+            val pkg = a.str("pkg").takeIf { it.isNotBlank() }
+            synchronized(netEvents) {
+                if (pkg == null) {
+                    netEvents.clear(); netBodies.clear()
+                } else {
+                    val it = netEvents.iterator()
+                    while (it.hasNext()) {
+                        val ev = it.next()
+                        if (ev.optString("pkg") == pkg) { netBodies.remove(ev.optLong("id")); it.remove() }
+                    }
+                }
+            }
+            mapOf("ok" to true)
+        }
+
+        // ---- export / import / diagnostics (M9) ---------------------------
+        "configExport" -> configExport(a)
+        "configImport" -> configImport(a)
+        "diagRun" -> diagRun(a.str("check", "server"))
+        "deviceInfo" -> deviceInfo()
+        "mcpInfo" -> mcpStatusMap()
 
         else -> throw CoreException("UNKNOWN_METHOD", "unknown method: $method")
     }
@@ -707,6 +752,208 @@ class HookFacade(private val context: Context) {
         return mapOf("ok" to true, "format" to format, "content" to content)
     }
 
+    // ---- network capture helpers (M9) ----------------------------------------------
+
+    private fun onNetEvent(pkg: String, pid: Int, script: String, payload: JSONObject) {
+        val id = netSeq.incrementAndGet()
+        val body = payload.optString("body", "").take(MAX_NET_BODY)
+        val ev = JSONObject().apply {
+            put("id", id)
+            put("pkg", pkg)
+            put("pid", pid)
+            put("script", script)
+            put("subType", payload.optString("subType", ""))
+            put("source", payload.optString("source", ""))
+            put("method", payload.optString("method", ""))
+            put("url", payload.optString("url", "").take(4000))
+            put("headers", payload.optString("headers", "").take(4000))
+            put("status", payload.optString("status", ""))
+            put("time", System.currentTimeMillis())
+            put("bodySize", body.length)
+            put("hasBody", body.isNotEmpty())
+            put("sessionId", pkg)
+        }
+        synchronized(netEvents) {
+            netEvents.add(ev)
+            while (netEvents.size > MAX_NET_EVENTS) {
+                val old = netEvents.removeAt(0)
+                netBodies.remove(old.optLong("id"))
+            }
+        }
+        if (body.isNotEmpty()) netBodies[id] = body
+        eventBus.emit("net", ev.toMap())
+    }
+
+    private fun netCaptureSet(pkg: String, on: Boolean): Map<String, Any?> {
+        requirePkg(pkg)
+        if (on) netCapture.add(pkg) else netCapture.remove(pkg)
+        val reload = runtime.reloadScripts(pkg, listOf(ScriptNames.GENERATED))
+        engineLog.info("net capture ${if (on) "started" else "stopped"} for $pkg", pkg)
+        return mapOf("ok" to true, "pkg" to pkg, "capturing" to on, "reload" to reload)
+    }
+
+    private fun netList(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").ifBlank { a.str("sessionId") }.takeIf { it.isNotBlank() }
+        val afterId = a.long("afterId", 0L)
+        val limit = a.int("limit", 100).coerceIn(1, 500)
+        val all = synchronized(netEvents) { netEvents.map { JSONObject(it.toString()) } }
+            .filter { pkg == null || it.optString("pkg") == pkg }
+            .sortedBy { it.optLong("id") }
+            .filter { it.optLong("id") > afterId }
+        val page = all.take(limit)
+        val nextAfterId = if (all.size > limit && page.isNotEmpty()) page.last().optLong("id") else null
+        return mapOf(
+            "items" to page.map { it.toMap() },
+            "total" to all.size,
+            "returned" to page.size,
+            "hasMore" to (all.size > limit),
+            "nextAfterId" to nextAfterId,
+        )
+    }
+
+    private fun netBody(a: JSONObject): Map<String, Any?> {
+        val id = a.long("id", 0L)
+        val body = netBodies[id] ?: throw CoreException("NOT_FOUND", "net body not found for id=$id")
+        val offset = a.int("offset", 0).coerceAtLeast(0)
+        val length = a.int("length", 0)
+        val total = body.length
+        if (offset >= total) {
+            return mapOf("ok" to true, "id" to id, "offset" to offset, "length" to 0, "total" to total, "part" to "", "content" to "", "hasMore" to false)
+        }
+        val end = if (length > 0) minOf(total, offset + length) else total
+        val part = body.substring(offset, end)
+        return mapOf(
+            "ok" to true, "id" to id, "offset" to offset, "length" to part.length, "total" to total,
+            "part" to part, "content" to part, "hasMore" to (end < total),
+        )
+    }
+
+    // ---- export / import / diagnostics (M9) -----------------------------------------
+
+    private fun configExport(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").takeIf { it.isNotBlank() }
+        val apps = if (pkg != null) {
+            requirePkg(pkg)
+            configStore.getAppConfig(pkg)?.let { listOf(it.toJson().toMap()) } ?: emptyList()
+        } else {
+            configStore.listAppConfigs().map { it.toJson().toMap() }
+        }
+        val out = mapOf(
+            "ok" to true,
+            "schema" to "andhook-config/0.2",
+            "exportedAt" to System.currentTimeMillis(),
+            "settings" to settings.toJson().toMap(),
+            "apps" to apps,
+        )
+        return out
+    }
+
+    private fun configImport(a: JSONObject): Map<String, Any?> {
+        val raw: JSONObject = when {
+            a.has("data") && a.opt("data") is JSONObject -> a.optJSONObject("data")!!
+            a.has("json") -> JSONObject(a.str("json"))
+            a.has("data") && a.opt("data") is String -> JSONObject(a.str("data"))
+            else -> throw CoreException("INVALID_ARGUMENT", "configImport requires data (object/string) or json")
+        }
+        val mode = if (a.str("mode", "merge").lowercase() == "replace") "replace" else "merge"
+        val importedApps = ArrayList<AppConfig>()
+        raw.optJSONArray("apps")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val cfg = AppConfig.fromJson(o)
+                if (ScriptNames.validPkg(cfg.pkg)) importedApps.add(cfg)
+            }
+        }
+        if (mode == "replace") {
+            for (existing in configStore.listAppConfigs()) {
+                if (importedApps.none { it.pkg == existing.pkg }) {
+                    configStore.deleteAppConfig(existing.pkg)
+                    runtime.unloadAllFromSessions(existing.pkg)
+                }
+            }
+        }
+        for (cfg in importedApps) {
+            configStore.saveAppConfig(cfg.copy(updatedAt = System.currentTimeMillis()))
+            runtime.reloadScripts(cfg.pkg, null)
+        }
+        raw.optJSONObject("settings")?.let { st ->
+            val patch = JSONObject(st.toString())
+            applySettings(patch)
+        }
+        emitStatus()
+        return mapOf("ok" to true, "mode" to mode, "appsImported" to importedApps.size, "packages" to importedApps.map { it.pkg })
+    }
+
+    private fun diagRun(check: String): Map<String, Any?> {
+        val items = ArrayList<Map<String, Any?>>()
+        when (check) {
+            "server" -> {
+                val info = serverManager.serverInfo
+                val emb = serverManager.embedded
+                items.add(mapOf("name" to "injectMode", "ok" to true, "detail" to info.mode))
+                items.add(mapOf("name" to "connected", "ok" to info.connected, "detail" to "${info.activeAddress.ifBlank { serverManager.currentAddress() }} ${info.lastError}".trim()))
+                items.add(mapOf("name" to "embedded", "ok" to emb.running, "detail" to if (emb.running) "pid=${emb.pid} port=${emb.port}" else emb.lastError.ifBlank { "未运行" }))
+                items.add(mapOf("name" to "clientVersion", "ok" to info.clientVersion.isNotBlank(), "detail" to info.clientVersion))
+            }
+            "su" -> {
+                val root = su.isRootAvailable()
+                val id = if (root) runCatching { su.run(RootCommands.id(), timeoutSec = 5) }.getOrNull() else null
+                items.add(mapOf("name" to "root", "ok" to root, "detail" to if (root) "su available" else "su not available"))
+                items.add(mapOf("name" to "uid", "ok" to (id?.ok == true), "detail" to (id?.output?.trim()?.take(80) ?: "")))
+            }
+            "frida_version" -> {
+                val client = runCatching { engine.clientVersion() }.getOrDefault("")
+                val server = serverManager.serverInfo.version
+                items.add(mapOf("name" to "client", "ok" to client.isNotBlank(), "detail" to client))
+                items.add(mapOf("name" to "server", "ok" to server.isNotBlank(), "detail" to server))
+                items.add(mapOf("name" to "compatible", "ok" to (client.isNotBlank() && server.isNotBlank() && FridaCompat.isCompatible(client, server)), "detail" to "major versions must match"))
+                items.add(mapOf("name" to "native", "ok" to com.andhook.app.core.frida.FridaNative.isAvailable(), "detail" to com.andhook.app.core.frida.FridaNative.lastError()))
+            }
+            "conflicts" -> {
+                val procs = runCatching { runtime.listProcesses() }.getOrDefault(emptyList())
+                val names = procs.map { it.name }
+                val known = listOf("frida-server", "frida-helper", "re.frida.server")
+                for (k in known) {
+                    val hits = names.filter { it.contains(k) }
+                    items.add(mapOf("name" to "process:$k", "ok" to hits.isEmpty(), "detail" to if (hits.isEmpty()) "not running" else hits.take(3).joinToString(",")))
+                }
+                val magisk = File("/sbin/.magisk").exists() || File("/data/adb/magisk").exists()
+                items.add(mapOf("name" to "magisk", "ok" to true, "detail" to if (magisk) "detected" else "not detected"))
+                val fridaTmp = File(RootCommands.DIR).exists()
+                items.add(mapOf("name" to "fridaDir", "ok" to true, "detail" to if (fridaTmp) RootCommands.DIR else "absent"))
+                val xposed = listOf("/system/framework/XposedBridge.jar", "/system/lib/libxposed_art.so", "/system/lib64/libxposed_art.so").filter { File(it).exists() }
+                items.add(mapOf("name" to "xposed", "ok" to xposed.isEmpty(), "detail" to if (xposed.isEmpty()) "not detected" else xposed.joinToString(",")))
+                val otherPorts = listOf(27042, 27043, 8888).filter { p -> runCatching { java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", p), 120); true } }.getOrDefault(false) }
+                items.add(mapOf("name" to "ports", "ok" to true, "detail" to if (otherPorts.isEmpty()) "none" else otherPorts.joinToString(",")))
+            }
+            else -> throw CoreException("INVALID_ARGUMENT", "unknown check: $check", "支持 server | su | frida_version | conflicts")
+        }
+        val ok = items.all { it["ok"] == true }
+        return mapOf("ok" to ok, "check" to check, "items" to items, "time" to System.currentTimeMillis())
+    }
+
+    private fun deviceInfo(): Map<String, Any?> {
+        val pkgInfo = runCatching {
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+        }.getOrNull()
+        return mapOf(
+            "ok" to true,
+            "manufacturer" to android.os.Build.MANUFACTURER,
+            "brand" to android.os.Build.BRAND,
+            "model" to android.os.Build.MODEL,
+            "device" to android.os.Build.DEVICE,
+            "androidVersion" to android.os.Build.VERSION.RELEASE,
+            "sdkInt" to android.os.Build.VERSION.SDK_INT,
+            "abis" to android.os.Build.SUPPORTED_ABIS.toList(),
+            "primaryAbi" to (android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: ""),
+            "supported" to (android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a")),
+            "root" to runCatching { su.isRootAvailable() }.getOrDefault(false),
+            "fridaVersion" to runCatching { engine.clientVersion() }.getOrDefault(""),
+            "appVersionName" to (pkgInfo?.versionName ?: ""),
+            "appVersionCode" to (if (android.os.Build.VERSION.SDK_INT >= 28) pkgInfo?.longVersionCode ?: 0L else (pkgInfo?.versionCode ?: 0).toLong()),
+        )
+    }
+
     // ---- status ------------------------------------------------------------------
 
     private fun mcpStatusMap(): Map<String, Any?> = mapOf(
@@ -720,6 +967,11 @@ class HookFacade(private val context: Context) {
 
     fun emitStatus() {
         eventBus.emit("status", statusMap())
+    }
+
+    companion object {
+        private const val MAX_NET_EVENTS = 500
+        private const val MAX_NET_BODY = 256 * 1024
     }
 
     fun statusMap(): Map<String, Any?> = mapOf(
