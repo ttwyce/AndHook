@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AndHook</string>
+    <string name="notification_channel_name">AndHook 引擎</string>
+    <string name="notification_channel_desc">Hook 引擎与 MCP 控制面常驻通知</string>
+    <string name="notification_title">AndHook 引擎运行中</string>
+    <string name="notification_text">Frida 注入源与 MCP 控制面已启动</string>
+</resources>
