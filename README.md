@@ -1,34 +1,96 @@
 # AndHook
 
-> Android **Frida capability manager** — config-driven hooks, Frida script repository, dual injection sources, persistence, and a **built-in MCP control plane**.
-> Flutter UI · Kotlin engine (frida-core via JNI) · GitHub Actions builds.
+> Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
+> Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-## Status
-
-🚧 **Design stage** — see [`docs/DESIGN.md`](docs/DESIGN.md) (v0.2).
+Version **v0.2.0** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
 | | SimpleHook | AndHook |
 |---|---|---|
 | Config-driven Java hooks | ✅ | ✅ (same 12-field config, 11 modes) |
-| Extension switches (crypto / dialogs / env / …) | ✅ | ✅ (aligned, subset in v1) |
+| Extension switches (crypto / dialogs / env / …) | ✅ | ✅ (catalog-driven, subset implemented in v0.2) |
 | Native hooks | ❌ | ✅ Frida scripts |
-| Frida script management | ❌ (export only) | ✅ multi-script repo, hot reload, logs |
-| Injection source | LSPosed framework | external frida-server / built-in frida-server |
-| Persistence | framework scope | + auto re-attach, fuse, boot autostart |
-| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP (~42 tools) |
-| UI | Kotlin + Compose | **Flutter** |
+| Frida script management | ❌ (export only) | ✅ multi-script repo, templates, hot reload, logs |
+| Injection source | LSPosed framework | external frida-server (default `127.0.0.1:8848`) / built-in frida-server (`27042`, needs root) |
+| Persistence | framework scope | ✅ per-app JSON config, auto-attach, fuse, boot autostart |
+| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **49 tools**, `http://127.0.0.1:18082/mcp` |
+| UI | Kotlin + Compose | **Flutter** (Riverpod + go_router) |
+
+## Feature map
+
+- **Home** — installed-app list (search / only-configured / only-running), global enable switch, engine status card, add app by package name.
+- **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / clear-fuse / auto-attach.
+- **Hook editor** — 12-field `HookConfig`, 11 hook modes, value syntax (`string/int/boolean/null/class(...)`), validation, save → auto generate JS.
+- **Script repository** — per-app scripts, built-in templates (empty / Java hook / native hook / SSL pinning), generated `__generated__.js` read-only view, hot reload, per-script enable.
+- **Extension catalog** — metadata-driven switches (base64, messageDigest, hmac, cipher, recordToast/Dialog/Signature, guiseSign, filterClipboard, exitConfig, fileMonitor, detectVpn, blockAdb) compiled into the generated JS.
+- **Records** — SQLite ring buffer (per-package cap + global cap), filters (type / keyword / package / marked), cursor paging, detail sheet, JSON/JSONL export, clear.
+- **DEX browser & Smali** — pure-Kotlin `classes*.dex` parser (classes / methods / fields, paging), smali text parser, one-tap "create hook" from a class/method.
+- **Network capture** — built-in OkHttp / HttpURLConnection / URL hook generator, body chunked read (256 KB cap, 500 entries), MCP `net_*` tools.
+- **Settings** — injection source, frida-server host/port, embedded server (start/stop), MCP port/LAN/token/start/stop/rotate, diagnostics, config export/import (merge | replace), device info.
 
 ## Architecture
 
-- **Flutter** — UI only (Riverpod, go_router, freezed).
-- **Kotlin foreground service** — engine: `FridaEngine` (JNI → `libfrida-core.so`), `ServerManager` (external / built-in frida-server), `TargetWatcher`, `ScriptManager`, `RecordSink` (SQLite), `McpServer` (streamable-http, Bearer, `127.0.0.1:18082/mcp`).
-- **MCP** — every UI action has a tool; every tool mutates the same `HookFacade`. See `docs/DESIGN.md` §5 for the full tool surface.
+```
+┌──────────────────────── Flutter UI (lib/) ────────────────────────┐
+│ pages → Riverpod providers → CoreBridge (MethodChannel)           │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │  invoke(method, args) / event stream
+┌─────────────────────────── Kotlin (android/) ─────────────────────┐
+│ MainActivity → HookCoreService (foreground)                       │
+│ HookFacade ── single serialized mutation/query API for UI + MCP   │
+│  ├─ ServerManager ── external / embedded frida-server (su+xz)     │
+│  ├─ RuntimeManager ── TargetWatcher /proc polling, attach, fuse   │
+│  ├─ ScriptManager ── scripts/<pkg>/*.js, templates, prelude       │
+│  ├─ HookSource ── JsGenerator + ExtensionJs + NetCaptureJs        │
+│  ├─ RecordSink ── records/andhook.db (SQLite) + logs              │
+│  └─ McpServer ── McpRouter → McpTools (49 tools), Bearer, 127.0.0.1│
+│ FridaEngine → FridaNative (JNI) → libfrida-core.a (static, arm64) │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+- **frida-core / frida-server are pinned to `17.32.1`** (client/server major must match). JNI is a thin C shim (`android/app/src/main/cpp/frida_jni.c`) linked against `libfrida-core.a`; `assets/prelude/java_bridge.js` is the frida-java-bridge IIFE prepended to scripts.
+- **Storage** (all local, nothing uploaded): `filesDir/config/apps/<pkg>.json`, `config/settings.json`, `scripts/<pkg>/<name>.js`, `records/andhook.db`, `logs/engine-<date>.log`, root files under `/data/local/tmp/andhook/`.
+- **Security**: engines serialize per package; MCP listens on `127.0.0.1` only by default, 48-hex Bearer token (constant-time compare, fingerprint only in status), auth failure rate-limit (10/min/IP → 429), 1 MB body cap, dangerous tools require `confirm: true`, no arbitrary shell tool. The app ships **no** target-specific hook configs.
 
 ## Build
 
-GitHub Actions builds release APKs on push of tags like `v1.0.0`. See `.github/workflows/release.yml`.
+Requirements: Flutter 3.50.3 (Dart 3.14), JDK 17, Android SDK 36, NDK `28.2.13676358`, CMake `3.22.1` (all preinstalled on the CI runners).
+
+```bash
+flutter pub get
+./scripts/fetch_frida.sh      # downloads + SHA-256 verifies frida-core 17.32.1 devkit & frida-server (cached in .cache/frida)
+flutter analyze
+flutter test
+flutter build apk --release   # → build/app/outputs/flutter-apk/app-release.apk (arm64-v8a only)
+```
+
+`scripts/fetch_frida.sh` places `frida-core.h` + `libfrida-core.a` into `android/app/src/main/jniLibs/arm64-v8a/` and the compressed `frida-server-arm64.xz` into `android/app/src/main/assets/frida/`. These binaries are gitignored; override `FRIDA_VERSION` with matching `FRIDA_DEVKIT_SHA256` / `FRIDA_SERVER_SHA256` to bump.
+
+### CI & releases
+
+- `.github/workflows/ci.yml` — on push/PR to `main`: analyze, Flutter tests, debug APK build (compiles Kotlin + JNI), Kotlin JVM unit tests, uploads debug APK.
+- `.github/workflows/release.yml` — on tag `v*` (or manual dispatch): builds release APK, signs with secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_STORE_PASSWORD` when present (otherwise debug signing), publishes a GitHub Release with `AndHook-<tag>-arm64-v8a.apk` + `.sha256`.
+
+## MCP quick start
+
+1. Settings → MCP → start server (enabled by default on `127.0.0.1:18082`); copy the token from Settings (only shown locally; the API returns just a fingerprint).
+2. Call it:
+
+```bash
+curl -s http://127.0.0.1:18082/mcp \
+  -H "Authorization: Bearer $ANDHOOK_MCP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Full transport, error codes, tool schemas and examples: [`docs/MCP.md`](docs/MCP.md).
+
+## Tests
+
+- **Kotlin** (`android/app/src/test`, 95 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure).
+- **Flutter** (`test`, 16 tests): model parsing, descriptor helpers, HomePage widget test with a fake bridge.
 
 ## License
 

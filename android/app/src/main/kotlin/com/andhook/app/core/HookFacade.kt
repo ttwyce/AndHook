@@ -1,0 +1,1161 @@
+package com.andhook.app.core
+
+import android.content.Context
+import com.andhook.app.core.frida.AppRepository
+import com.andhook.app.core.frida.FridaEngine
+import com.andhook.app.core.frida.FridaCompat
+import com.andhook.app.core.frida.FusePolicy
+import com.andhook.app.core.frida.RootCommands
+import com.andhook.app.core.frida.ProcessMatch
+import com.andhook.app.core.frida.RuntimeManager
+import com.andhook.app.core.frida.ScriptManager
+import com.andhook.app.core.frida.ScriptNames
+import com.andhook.app.core.frida.ScriptTemplates
+import com.andhook.app.core.frida.ServerManager
+import com.andhook.app.core.frida.SuManager
+import com.andhook.app.core.frida.TargetWatcher
+import com.andhook.app.core.hook.DexParser
+import com.andhook.app.core.hook.HookSource
+import com.andhook.app.core.hook.SmaliParser
+import com.andhook.app.core.mcp.Auth
+import com.andhook.app.core.mcp.McpRouter
+import com.andhook.app.core.mcp.McpServer
+import com.andhook.app.core.mcp.McpTools
+import com.andhook.app.core.model.HookConfig
+import com.andhook.app.core.model.AppConfig
+import com.andhook.app.core.model.Settings
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * The single entry point shared by the Flutter UI (via [CorePlugin]) and the
+ * built-in MCP server (via [com.andhook.app.core.mcp.McpTools]). All mutating
+ * operations run on one serial executor ("andhook-facade") so UI and MCP
+ * calls never race (DESIGN §5.5).
+ */
+class HookFacade(private val context: Context) {
+    val appContext: Context = context.applicationContext
+    val filesDir: File = context.filesDir
+    val configStore = ConfigStore(File(filesDir, "config"))
+    val eventBus = EventBus()
+    val engineLog = EngineLog(File(filesDir, "logs"))
+
+    @Volatile
+    var settings: Settings = configStore.loadSettings()
+
+    val engine = FridaEngine { msg -> engineLog.info(msg) }
+    val su = SuManager { msg -> engineLog.info(msg) }
+    val serverManager = ServerManager(appContext, engine, su) { msg -> engineLog.info(msg) }
+    val appRepo = AppRepository(appContext)
+    val scriptManager = ScriptManager(filesDir, appContext.assets)
+    val recordSink = RecordSink(appContext) { settings.maxRecordsMb.toLong() * 1024L * 1024L }
+    val fuse = FusePolicy(threshold = settings.fuseThreshold)
+
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "andhook-facade").apply { isDaemon = true }
+    }
+
+    // ---- network capture store (M9) ------------------------------------------
+    private val netCapture = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val netEvents = java.util.Collections.synchronizedList(ArrayList<JSONObject>())
+    private val netBodies = java.util.Collections.synchronizedMap(HashMap<Long, String>())
+    private val netSeq = AtomicLong(0L)
+
+    private val generatedSource: (AppConfig) -> String = { cfg ->
+        HookSource.generate(cfg, settings, netCapture.contains(cfg.pkg))
+    }
+
+    val runtime = RuntimeManager(
+        context = appContext,
+        engine = engine,
+        server = serverManager,
+        su = su,
+        configStore = configStore,
+        scriptManager = scriptManager,
+        recordSink = recordSink,
+        engineLog = engineLog,
+        eventBus = eventBus,
+        fuse = fuse,
+        settingsProvider = { settings },
+        generatedSource = generatedSource,
+        post = { r -> executor.execute(r) },
+        onStatusChanged = { emitStatus() },
+    )
+
+    val watcher = TargetWatcher(
+        runtime = runtime,
+        server = serverManager,
+        fuse = fuse,
+        settingsProvider = { settings },
+        post = { r -> executor.execute(r) },
+        log = { msg -> engineLog.warn(msg) },
+    )
+
+    val mcpTools = McpTools(
+        call = { method, args -> dispatch(method, args) },
+        info = { mcpStatusMap() },
+        exportDir = File(filesDir, "exports"),
+    )
+    val mcpRouter = McpRouter(mcpTools, serverVersion = McpRouter.APP_VERSION, log = { msg -> engineLog.info(msg) })
+    val mcpServer = McpServer(mcpRouter, tokenProvider = { settings.mcpToken }, log = { msg -> engineLog.info(msg) })
+
+    init {
+        serverManager.configure(settings.injectMode, settings.host, settings.port, settings.embeddedPort)
+        runtime.netSink = { pkg, pid, script, payload -> onNetEvent(pkg, pid, script, payload) }
+    }
+
+    fun start() {
+        engineLog.pruneOldFiles()
+        engineLog.info("HookFacade started (injectMode=${settings.injectMode}, endpoint=${serverManager.currentAddress()})")
+        emitStatus()
+        // Connect asynchronously so Service.onCreate / main thread never blocks on frida.
+        executor.execute {
+            runCatching {
+                if (settings.injectMode == "embedded") serverManager.refreshEmbedded(force = true)
+                if (settings.injectMode == "external" || serverManager.embedded.running) serverManager.reconnect()
+            }
+            watcher.start()
+            syncMcp()
+            emitStatus()
+        }
+    }
+
+    /** Starts/stops/rebinds the MCP server to match the current settings (called on the facade executor). */
+    private fun syncMcp() {
+        if (settings.mcpEnabled) {
+            if (!mcpServer.isRunning || mcpServer.port != settings.mcpPort || mcpServer.lan != settings.mcpLan) {
+                runCatching { mcpServer.start(settings.mcpPort, settings.mcpLan) }
+                    .onFailure { engineLog.error("MCP start failed: ${it.message}") }
+            }
+        } else if (mcpServer.isRunning) {
+            mcpServer.stop()
+        }
+    }
+
+    fun close() {
+        runCatching { mcpServer.stop() }
+        runCatching { watcher.stop() }
+        runCatching { runtime.resetSessions("service stopped") }
+        runCatching { serverManager.stopEmbedded() }
+        executor.shutdownNow()
+        runCatching { recordSink.close() }
+        engineLog.info("HookFacade closed")
+    }
+
+    fun <T> runOp(timeoutSec: Long = 60, block: () -> T): T {
+        if (Thread.currentThread().name == "andhook-facade") return block()
+        val future = executor.submit(Callable { block() })
+        try {
+            return future.get(timeoutSec, TimeUnit.SECONDS)
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            if (cause is CoreException) throw cause
+            throw CoreException("INTERNAL", cause?.message ?: "internal error", "")
+        } catch (e: TimeoutException) {
+            future.cancel(true)
+            throw CoreException("TIMEOUT", "operation timed out after ${timeoutSec}s")
+        }
+    }
+
+    /** MethodChannel entry point. */
+    fun dispatch(method: String, args: JSONObject): Any? = runOp { handle(method, args) }
+
+    internal fun handle(method: String, a: JSONObject): Any? = when (method) {
+        // ---- settings / status ------------------------------------------
+        "getStatus" -> statusMap()
+        "getSettings" -> settings.toJson().toMap()
+        "setSettings" -> applySettings(a.obj("settings") ?: JSONObject())
+        "ping" -> mapOf("ok" to true, "time" to System.currentTimeMillis())
+
+        // ---- injection source (M1) --------------------------------------
+        "setInjectMode" -> setInjectMode(a)
+        "testConnection" -> serverManager.testConnection(a.str("host", settings.host), a.int("port", settings.port))
+        "startEmbedded" -> {
+            val result = serverManager.startEmbedded()
+            runtime.resetSessions("")
+            emitStatus()
+            mapOf("ok" to true) + serverManager.embeddedMap() + mapOf("pid" to result.pid, "version" to result.version)
+        }
+        "stopEmbedded" -> {
+            runtime.resetSessions("内置 frida-server 已停止")
+            serverManager.stopEmbedded()
+            emitStatus()
+            mapOf("ok" to true) + serverManager.embeddedMap()
+        }
+        "startServer" -> {
+            val ok = if (settings.injectMode == "embedded") {
+                serverManager.startEmbedded()
+                runtime.resetSessions("")
+                true
+            } else {
+                serverManager.connectExternal(a.str("host", settings.host), a.int("port", settings.port))
+            }
+            runtime.resetSessions(if (ok) "" else "frida-server 未连接")
+            emitStatus()
+            if (!ok) {
+                throw CoreException(
+                    "SERVER_NOT_CONNECTED",
+                    serverManager.serverInfo.lastError.ifBlank { "connect failed" },
+                    "请确认 frida-server 正在运行，且 host/port 配置正确",
+                )
+            }
+            mapOf("ok" to true, "server" to serverManager.serverMap())
+        }
+        "stopServer" -> {
+            serverManager.disconnect()
+            runtime.resetSessions("已断开与 frida-server 的连接")
+            emitStatus()
+            mapOf("ok" to true, "server" to serverManager.serverMap())
+        }
+        "serverStatus" -> mapOf("server" to serverManager.serverMap(), "embedded" to serverManager.embeddedMap())
+
+        // ---- apps (M2) --------------------------------------------------
+        "appList" -> mapOf("apps" to appListMaps(a.bool("includeSystem", false), a.int("limit", 500)))
+        "appGet" -> appGet(a.str("pkg"))
+        "appSetEnabled", "setAppEnabled" -> runtime.setAppEnabled(
+            a.str("pkg"), a.bool("enabled", false), appRepo.labelOf(a.str("pkg")),
+        )
+        "appSetAutoAttach" -> runtime.setAppAutoAttach(
+            a.str("pkg"), a.bool("autoAttach", true),
+            if (a.has("autoAttachSubprocess")) a.bool("autoAttachSubprocess") else null,
+        )
+        "appAttach", "attach" -> runtime.attach(a.str("pkg"), "manual")
+        "appDetach", "detach" -> runtime.detach(a.str("pkg"), "manual")
+        "appRelaunch", "relaunch" -> runtime.relaunch(a.str("pkg"))
+        "appClearFuse" -> runtime.clearFuse(a.str("pkg"))
+        "appPid" -> appPid(a.str("pkg"))
+
+        // ---- hook configs (M6) ------------------------------------------
+        "hookList" -> hookList(a.str("pkg"))
+        "hookGet" -> mapOf("pkg" to a.str("pkg"), "hook" to hookGet(a.str("pkg"), a.str("id")).toJson().toMap())
+        "hookAdd", "hookCreate" -> hookAdd(a)
+        "hookUpdate", "hookEdit" -> hookUpdate(a)
+        "hookDelete", "hookRemove" -> hookDelete(a.str("pkg"), a.str("id"))
+        "hookToggle" -> hookToggle(a.str("pkg"), a.str("id"), a.bool("enable", true))
+        "hookExportJs" -> hookExportJs(a.str("pkg"))
+
+        // ---- extensions (M7) --------------------------------------------
+        "extensionGet" -> extensionGet(a.str("pkg"))
+        "extensionPatch", "extensionSet" -> extensionPatch(a)
+        "extensionOptions" -> extensionOptions(a.str("pkg"))
+        "extensionReset" -> extensionReset(a.str("pkg"))
+
+        // ---- scripts (M3) -----------------------------------------------
+        "listScripts" -> mapOf("pkg" to a.str("pkg"), "scripts" to scriptMaps(a.str("pkg")))
+        "scriptGet" -> scriptGet(a.str("pkg"), a.str("name"))
+        "saveScript", "scriptSave" -> saveScript(a.str("pkg"), a.str("name"), a.str("code"), if (a.has("enabled")) a.bool("enabled") else null)
+        "scriptImport" -> scriptImport(a)
+        "deleteScript", "scriptDelete" -> deleteScript(a.str("pkg"), a.str("name"))
+        "setScriptEnabled", "scriptEnable" -> setScriptEnabled(a.str("pkg"), a.str("name"), a.bool("enabled", true))
+        "renameScript", "scriptRename" -> renameScript(a.str("pkg"), a.str("oldName"), a.str("newName", a.str("name")))
+        "scriptReload" -> runtime.reloadScripts(a.str("pkg"), a.str("name").takeIf { it.isNotBlank() }?.let { listOf(it) })
+        "scriptTemplates" -> mapOf("templates" to ScriptTemplates.ALL.map { it.toMap() })
+        "scriptLogs" -> mapOf("items" to recordSink.queryLogs(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            script = a.str("script").takeIf { it.isNotBlank() },
+            level = a.str("level").takeIf { it.isNotBlank() },
+            since = a.long("since", 0L),
+            limit = a.int("limit", 200),
+        ))
+
+        // ---- records & logs (M4) ----------------------------------------
+        "getRecords" -> recordList(a)
+        "recordList" -> recordList(a)
+        "recordGet" -> recordSink.get(a.long("id", 0L))?.toMap()
+            ?: throw CoreException("NOT_FOUND", "record not found")
+        "recordStats" -> recordSink.stats(a.str("pkg").takeIf { it.isNotBlank() })
+        "recordSetState" -> recordSetState(a)
+        "recordMarkAllRead" -> mapOf("ok" to true, "updated" to recordSink.markAllRead(a.str("pkg").takeIf { it.isNotBlank() }))
+        "recordDelete" -> recordDelete(a)
+        "recordClear", "clearRecords" -> {
+            val pkg = a.str("pkg").takeIf { it.isNotBlank() }
+            val deleted = recordSink.clear(pkg)
+            if (pkg == null) recordSink.clearLogs()
+            mapOf("ok" to true, "deleted" to deleted)
+        }
+        "recordExport" -> recordExport(a)
+        "logList" -> mapOf("items" to recordSink.queryLogs(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            script = a.str("script").takeIf { it.isNotBlank() },
+            level = a.str("level").takeIf { it.isNotBlank() },
+            since = a.long("since", 0L),
+            limit = a.int("limit", 200),
+        ))
+        "clearLogs" -> mapOf("ok" to true, "deleted" to recordSink.clearLogs())
+        "getEngineLogs" -> mapOf("items" to engineLog.query(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            script = a.str("script").takeIf { it.isNotBlank() },
+            since = a.long("since", 0L),
+            limit = a.int("limit", 200),
+        ).map { it.toMap() })
+
+        // ---- DEX browser & smali (M9) ---------------------------------------
+        "dexFiles" -> dexFiles(a.str("pkg"))
+        "dexParse" -> dexParse(a)
+        "smaliParse" -> smaliParse(a.str("text"))
+
+        // ---- MCP control (M5) ----------------------------------------------
+        "mcpStart" -> {
+            val patch = JSONObject().put("mcpEnabled", true)
+            if (a.has("port")) patch.put("mcpPort", a.int("port", settings.mcpPort))
+            if (a.has("lan")) patch.put("mcpLan", a.bool("lan", settings.mcpLan))
+            if (a.has("token") && a.str("token").isNotBlank()) patch.put("mcpToken", a.str("token"))
+            applySettings(patch)
+            mapOf("ok" to true, "mcp" to mcpStatusMap())
+        }
+        "mcpStop" -> {
+            applySettings(JSONObject().put("mcpEnabled", false))
+            mapOf("ok" to true, "mcp" to mcpStatusMap())
+        }
+        "mcpResetToken", "resetMcpToken" -> {
+            configStore.resetToken()
+            settings = configStore.loadSettings()
+            emitStatus()
+            mapOf("ok" to true, "mcp" to mcpStatusMap(), "tokenFingerprint" to Auth.fingerprint(settings.mcpToken))
+        }
+        "mcpInfo" -> mcpStatusMap()
+
+        // ---- network capture (M9) -----------------------------------------
+        "netCaptureStart" -> netCaptureSet(a.str("pkg"), true)
+        "netCaptureStop" -> netCaptureSet(a.str("pkg"), false)
+        "netCaptureStatus" -> mapOf(
+            "capturing" to (a.str("pkg").let { it.isNotBlank() && netCapture.contains(it) } || (a.str("pkg").isBlank() && netCapture.isNotEmpty())),
+            "packages" to synchronized(netCapture) { netCapture.toList() },
+        )
+        "netList" -> netList(a)
+        "netBody" -> netBody(a)
+        "netClear" -> {
+            val pkg = a.str("pkg").takeIf { it.isNotBlank() }
+            synchronized(netEvents) {
+                if (pkg == null) {
+                    netEvents.clear(); netBodies.clear()
+                } else {
+                    val it = netEvents.iterator()
+                    while (it.hasNext()) {
+                        val ev = it.next()
+                        if (ev.optString("pkg") == pkg) { netBodies.remove(ev.optLong("id")); it.remove() }
+                    }
+                }
+            }
+            mapOf("ok" to true)
+        }
+
+        // ---- export / import / diagnostics (M9) ---------------------------
+        "configExport" -> configExport(a)
+        "configImport" -> configImport(a)
+        "diagRun" -> diagRun(a.str("check", "server"))
+        "deviceInfo" -> deviceInfo()
+        "mcpInfo" -> mcpStatusMap()
+
+        else -> throw CoreException("UNKNOWN_METHOD", "unknown method: $method")
+    }
+
+    // ---- injection source helpers -------------------------------------------
+
+    private fun setInjectMode(a: JSONObject): Map<String, Any?> {
+        val patch = JSONObject()
+        if (a.has("mode")) patch.put("injectMode", a.str("mode", settings.injectMode))
+        if (a.has("injectMode")) patch.put("injectMode", a.str("injectMode", settings.injectMode))
+        if (a.has("host")) patch.put("host", a.str("host", settings.host))
+        if (a.has("port")) patch.put("port", a.int("port", settings.port))
+        if (a.has("embeddedPort")) patch.put("embeddedPort", a.int("embeddedPort", settings.embeddedPort))
+        val next = applySettings(patch)
+        return mapOf("ok" to true, "settings" to next, "server" to serverManager.serverMap())
+    }
+
+    fun applySettings(patch: JSONObject): Map<String, Any?> {
+        val prev = settings
+        val merged = prev.toJson()
+        val keys = patch.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            merged.put(k, patch.opt(k))
+        }
+        val next = Settings.fromJson(merged).normalized()
+        if (next.mcpToken.isBlank()) next.mcpToken = prev.mcpToken
+        settings = configStore.saveSettings(next)
+        fuse.threshold = next.fuseThreshold
+        engineLog.info("settings updated")
+        val endpointChanged = prev.injectMode != next.injectMode ||
+            prev.host != next.host ||
+            prev.port != next.port ||
+            prev.embeddedPort != next.embeddedPort
+        serverManager.configure(next.injectMode, next.host, next.port, next.embeddedPort)
+        if (endpointChanged) {
+            engineLog.info("inject source changed: mode=${next.injectMode}, endpoint=${serverManager.currentAddress()}")
+            runtime.resetSessions("注入源已切换")
+            runCatching { if (next.injectMode == "embedded") serverManager.refreshEmbedded(force = true) }
+            serverManager.reconnect()
+        }
+        syncMcp()
+        emitStatus()
+        return settings.toJson().toMap()
+    }
+
+    // ---- app helpers ----------------------------------------------------------
+
+    private fun appListMaps(includeSystem: Boolean, limit: Int): List<Map<String, Any?>> {
+        val configs = configStore.listAppConfigs().associateBy { it.pkg }
+        val out = ArrayList<Map<String, Any?>>()
+        for (app in appRepo.listInstalled(includeSystem, limit)) {
+            val cfg = configs[app.pkg]
+            val rt = runtime.runtimeMap(app.pkg)
+            out.add(
+                mapOf(
+                    "pkg" to app.pkg,
+                    "label" to app.label,
+                    "system" to app.system,
+                    "versionName" to app.versionName,
+                    "uid" to app.uid,
+                    "enabled" to (cfg?.enabled == true),
+                    "configured" to (cfg != null),
+                    "autoAttach" to (cfg?.autoAttach ?: true),
+                    "autoAttachSubprocess" to (cfg?.autoAttachSubprocess ?: false),
+                    "injected" to rt["injected"],
+                    "pid" to rt["pid"],
+                    "scriptCount" to rt["scriptCount"],
+                    "fuse" to rt["fuse"],
+                    "fuseReason" to rt["fuseReason"],
+                    "lastError" to rt["lastError"],
+                )
+            )
+        }
+        // configured apps that are not installed anymore (or hidden) still need to show up
+        val known = out.map { it["pkg"] as String }.toSet()
+        for (cfg in configs.values) {
+            if (cfg.pkg in known) continue
+            val rt = runtime.runtimeMap(cfg.pkg)
+            out.add(
+                mapOf(
+                    "pkg" to cfg.pkg,
+                    "label" to cfg.appName.ifBlank { cfg.pkg },
+                    "system" to false,
+                    "versionName" to "",
+                    "uid" to 0,
+                    "enabled" to cfg.enabled,
+                    "configured" to true,
+                    "autoAttach" to cfg.autoAttach,
+                    "autoAttachSubprocess" to cfg.autoAttachSubprocess,
+                    "injected" to rt["injected"],
+                    "pid" to rt["pid"],
+                    "scriptCount" to rt["scriptCount"],
+                    "fuse" to rt["fuse"],
+                    "fuseReason" to rt["fuseReason"],
+                    "lastError" to rt["lastError"],
+                    "missing" to true,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun appGet(pkg: String): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val label = appRepo.labelOf(pkg)
+        val cfg = configStore.getAppConfig(pkg)
+            ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+        val installed = appRepo.isInstalled(pkg)
+        return mapOf(
+            "pkg" to pkg,
+            "label" to cfg.appName.ifBlank { label.ifBlank { pkg } },
+            "installed" to installed,
+            "config" to cfg.toJson().toMap(),
+            "runtime" to runtime.runtimeMap(pkg),
+            "scripts" to scriptMaps(pkg),
+        )
+    }
+
+    private fun appPid(pkg: String): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val procs = runtime.listProcesses().map { it.pid to it.name }
+        val pids = ProcessMatch.match(procs, pkg, includeSub = true)
+        return mapOf(
+            "pkg" to pkg,
+            "pids" to pids,
+            "mainPid" to (pids.firstOrNull() ?: 0),
+            "subPids" to pids.drop(1),
+            "attached" to runtime.sessionPids(pkg).toList(),
+        )
+    }
+
+    // ---- hook config helpers (M6) ---------------------------------------------
+
+    private fun requirePkg(pkg: String) {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+    }
+
+    private fun cfgOrNew(pkg: String): AppConfig {
+        requirePkg(pkg)
+        val label = appRepo.labelOf(pkg)
+        return configStore.getAppConfig(pkg) ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+    }
+
+    private fun saveCfgAndReload(pkg: String, cfg: AppConfig): Map<String, Any?> {
+        val saved = configStore.saveAppConfig(cfg.copy(updatedAt = System.currentTimeMillis()))
+        val reload = runtime.reloadScripts(pkg, listOf(ScriptNames.GENERATED))
+        return mapOf("config" to saved.toJson().toMap(), "reload" to reload)
+    }
+
+    private fun hookFields(a: JSONObject): JSONObject = a.optJSONObject("hook") ?: a
+
+    private fun hookList(pkg: String): Map<String, Any?> {
+        requirePkg(pkg)
+        val cfg = configStore.getAppConfig(pkg)
+        val hooks = cfg?.hooks?.map { it.toJson().toMap() } ?: emptyList()
+        return mapOf("pkg" to pkg, "hooks" to hooks, "count" to hooks.size)
+    }
+
+    private fun hookGet(pkg: String, id: String): com.andhook.app.core.model.HookConfig {
+        requirePkg(pkg)
+        if (id.isBlank()) throw CoreException("INVALID_ARGUMENT", "hook id is required")
+        val cfg = configStore.getAppConfig(pkg) ?: throw CoreException("APP_NOT_CONFIGURED", "no app config for $pkg")
+        return cfg.hooks.firstOrNull { it.id == id }
+            ?: throw CoreException("HOOK_NOT_FOUND", "hook not found: $id")
+    }
+
+    private fun hookAdd(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val cfg = cfgOrNew(pkg)
+        val fields = hookFields(a)
+        var hook = com.andhook.app.core.model.HookConfig.fromJson(fields).normalized()
+        if (hook.id.isBlank() || cfg.hooks.any { it.id == hook.id }) {
+            hook = hook.copy(id = com.andhook.app.core.model.HookConfig.newId())
+        }
+        val hooks = cfg.hooks.toMutableList()
+        hooks.add(hook)
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "hook" to hook.toJson().toMap()) + saved
+    }
+
+    private fun hookUpdate(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val id = a.str("id")
+        val current = hookGet(pkg, id)
+        val cfg = cfgOrNew(pkg)
+        val merged = current.toJson()
+        val patch = hookFields(a)
+        val keys = patch.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k == "id" || k == "pkg" || k == "hook") continue
+            merged.put(k, patch.opt(k))
+        }
+        val updated = com.andhook.app.core.model.HookConfig.fromJson(merged).normalized().copy(id = current.id)
+        val hooks = cfg.hooks.map { if (it.id == current.id) updated else it }
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "hook" to updated.toJson().toMap()) + saved
+    }
+
+    private fun hookDelete(pkg: String, id: String): Map<String, Any?> {
+        val current = hookGet(pkg, id)
+        val cfg = cfgOrNew(pkg)
+        val hooks = cfg.hooks.filter { it.id != current.id }
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "deleted" to id) + saved
+    }
+
+    private fun hookToggle(pkg: String, id: String, enable: Boolean): Map<String, Any?> {
+        val current = hookGet(pkg, id)
+        val cfg = cfgOrNew(pkg)
+        val updated = current.copy(enable = enable)
+        val hooks = cfg.hooks.map { if (it.id == current.id) updated else it }
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "hook" to updated.toJson().toMap()) + saved
+    }
+
+    private fun hookExportJs(pkg: String): Map<String, Any?> {
+        requirePkg(pkg)
+        val cfg = configStore.getAppConfig(pkg) ?: throw CoreException("APP_NOT_CONFIGURED", "no app config for $pkg")
+        val code = generatedSource(cfg)
+        return mapOf(
+            "ok" to true, "pkg" to pkg, "code" to code, "length" to code.length,
+            "hookCount" to cfg.hooks.size, "enabledHooks" to cfg.hooks.count { it.enable },
+        )
+    }
+
+    // ---- extension helpers (M7) --------------------------------------------------
+
+    private fun extensionPayload(pkg: String, cfg: AppConfig, norm: JSONObject): Map<String, Any?> = mapOf(
+        "ok" to true,
+        "pkg" to pkg,
+        "extensions" to norm.toMap(),
+        "catalog" to com.andhook.app.core.hook.ExtensionCatalog.describe(norm),
+        "generated" to com.andhook.app.core.hook.ExtensionJs.generate(norm, settings).isNotBlank(),
+    )
+
+    private fun extensionGet(pkg: String): Map<String, Any?> {
+        val cfg = cfgOrNew(pkg)
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.normalize(cfg.extensions)
+        return extensionPayload(pkg, cfg, norm)
+    }
+
+    private fun extensionPatch(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val cfg = cfgOrNew(pkg)
+        val patch = a.optJSONObject("patch") ?: a.optJSONObject("extensions") ?: a.optJSONObject("values")
+            ?: JSONObject(a.toString()).also { o -> o.remove("pkg"); o.remove("patch"); o.remove("extensions"); o.remove("values") }
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.patch(cfg.extensions, patch)
+        val saved = saveCfgAndReload(pkg, cfg.copy(extensions = norm))
+        return extensionPayload(pkg, cfg.copy(extensions = norm), norm) + mapOf("reload" to saved["reload"])
+    }
+
+    private fun extensionOptions(pkg: String): Map<String, Any?> {
+        val cfg = if (pkg.isNotBlank() && ScriptNames.validPkg(pkg)) configStore.getAppConfig(pkg) else null
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.normalize(cfg?.extensions)
+        val desc = com.andhook.app.core.hook.ExtensionCatalog.describe(norm)
+        return mapOf(
+            "groups" to desc["groups"],
+            "switches" to desc["switches"],
+            "supported" to desc["supported"],
+            "values" to desc["values"],
+        )
+    }
+
+    private fun extensionReset(pkg: String): Map<String, Any?> {
+        val cfg = cfgOrNew(pkg)
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.normalize(JSONObject())
+        saveCfgAndReload(pkg, cfg.copy(extensions = JSONObject()))
+        return extensionPayload(pkg, cfg.copy(extensions = JSONObject()), norm)
+    }
+
+    // ---- script helpers -------------------------------------------------------
+
+    private fun scriptMaps(pkg: String): List<Map<String, Any?>> {
+        if (!ScriptNames.validPkg(pkg)) return emptyList()
+        val loaded = runtime.loadedScriptNames(pkg)
+        val out = ArrayList<Map<String, Any?>>()
+        val cfg = configStore.getAppConfig(pkg)
+        val gen = if (cfg != null) runCatching { generatedSource(cfg) }.getOrDefault("") else ""
+        if (gen.isNotBlank()) {
+            out.add(
+                mapOf(
+                    "name" to ScriptNames.GENERATED,
+                    "enabled" to true,
+                    "size" to gen.length,
+                    "updatedAt" to (cfg?.updatedAt ?: 0L),
+                    "loaded" to (ScriptNames.GENERATED in loaded),
+                    "lastError" to "",
+                    "generated" to true,
+                )
+            )
+        }
+        for (s in scriptManager.list(pkg)) {
+            out.add(
+                mapOf(
+                    "name" to s.name,
+                    "enabled" to s.enabled,
+                    "size" to s.size,
+                    "updatedAt" to s.updatedAt,
+                    "loaded" to (s.name in loaded),
+                    "lastError" to "",
+                    "generated" to false,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun scriptGet(pkg: String, name: String): Map<String, Any?> {
+        if (name == ScriptNames.GENERATED) {
+            val cfg = configStore.getAppConfig(pkg) ?: throw CoreException("APP_NOT_CONFIGURED", "no app config for $pkg")
+            val gen = generatedSource(cfg)
+            return mapOf(
+                "name" to name, "code" to gen, "enabled" to true, "generated" to true,
+                "loaded" to (name in runtime.loadedScriptNames(pkg)),
+            )
+        }
+        val code = scriptManager.read(pkg, name) ?: throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
+        val enabled = scriptManager.list(pkg).firstOrNull { it.name == name }?.enabled ?: false
+        return mapOf(
+            "name" to name, "code" to code, "enabled" to enabled, "generated" to false,
+            "loaded" to (name in runtime.loadedScriptNames(pkg)),
+        )
+    }
+
+    private fun saveScript(pkg: String, rawName: String, code: String, enabled: Boolean?): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val saved = scriptManager.save(pkg, rawName, code, enabled)
+        val reload = runtime.reloadScripts(pkg, listOf(saved.name))
+        appRepo.labelOf(pkg).takeIf { it.isNotBlank() }?.let { label ->
+            val cfg = configStore.getAppConfig(pkg)
+            if (cfg == null || cfg.appName.isBlank()) {
+                configStore.saveAppConfig((cfg ?: AppConfig(pkg = pkg)).copy(appName = label))
+            }
+        }
+        return mapOf(
+            "ok" to true,
+            "script" to mapOf(
+                "name" to saved.name, "enabled" to saved.enabled, "size" to saved.size,
+                "updatedAt" to saved.updatedAt, "generated" to false,
+                "loaded" to (saved.name in runtime.loadedScriptNames(pkg)),
+            ),
+            "reload" to reload,
+        )
+    }
+
+    private fun scriptImport(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val code = a.str("code")
+        if (code.isBlank()) throw CoreException("EMPTY_CODE", "script code is empty")
+        var name = a.str("name")
+        if (name.isBlank()) name = a.str("fileName")
+        if (name.isBlank()) {
+            name = "imported_" + java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        }
+        return saveScript(pkg, name, code, if (a.has("enabled")) a.bool("enabled") else null)
+    }
+
+    private fun deleteScript(pkg: String, name: String): Map<String, Any?> {
+        if (name == ScriptNames.GENERATED) throw CoreException("READONLY", "generated script cannot be deleted")
+        val removed = scriptManager.delete(pkg, name)
+        if (!removed) throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
+        runtime.unloadScriptFromSessions(pkg, name)
+        return mapOf("ok" to true, "name" to name)
+    }
+
+    private fun setScriptEnabled(pkg: String, name: String, enabled: Boolean): Map<String, Any?> {
+        if (name == ScriptNames.GENERATED) throw CoreException("READONLY", "generated script is controlled by hook configs")
+        if (!scriptManager.setEnabled(pkg, name, enabled)) throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
+        val reload = if (enabled) {
+            runtime.reloadScripts(pkg, listOf(name))
+        } else {
+            runtime.unloadScriptFromSessions(pkg, name)
+            mapOf("ok" to true, "pkg" to pkg, "attached" to (runtime.getRuntime(pkg)?.injected == true))
+        }
+        return mapOf("ok" to true, "name" to name, "enabled" to enabled, "reload" to reload)
+    }
+
+    private fun renameScript(pkg: String, oldName: String, newName: String): Map<String, Any?> {
+        if (oldName == ScriptNames.GENERATED || newName == ScriptNames.GENERATED) {
+            throw CoreException("READONLY", "generated script cannot be renamed")
+        }
+        val renamed = scriptManager.rename(pkg, oldName, newName)
+        runtime.unloadScriptFromSessions(pkg, oldName)
+        val reload = runtime.reloadScripts(pkg, listOf(renamed.name))
+        return mapOf("ok" to true, "script" to mapOf("name" to renamed.name, "enabled" to renamed.enabled), "reload" to reload)
+    }
+
+    // ---- record helpers ---------------------------------------------------------
+
+    private fun recordList(a: JSONObject): Map<String, Any?> {
+        val q = RecordQuery.fromJson(a)
+        val items = recordSink.list(q).map { it.toMap() }
+        val total = recordSink.count(RecordQuery(
+            pkg = q.pkg, type = q.type, keyword = q.keyword, since = q.since, until = q.until,
+            marked = q.marked, script = q.script,
+        ))
+        val nextAfterId = if (items.size >= q.limit && items.isNotEmpty()) {
+            (items.last()["id"] as? Long) ?: 0L
+        } else null
+        return mapOf(
+            "items" to items,
+            "total" to total,
+            "limit" to q.limit,
+            "offset" to q.offset,
+            "nextAfterId" to nextAfterId,
+            "hasMore" to (items.size >= q.limit),
+        )
+    }
+
+    private fun recordSetState(a: JSONObject): Map<String, Any?> {
+        val ids = ArrayList<Long>()
+        a.optJSONArray("ids")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val v = arr.optLong(i, -1L)
+                if (v > 0) ids.add(v)
+            }
+        }
+        if (ids.isEmpty() && a.has("id")) {
+            val id = a.long("id", 0L)
+            if (id > 0) ids.add(id)
+        }
+        val marked = if (a.has("marked") && !a.isNull("marked")) a.bool("marked") else null
+        val read = if (a.has("read") && !a.isNull("read")) a.bool("read") else null
+        val updated = recordSink.setState(ids, marked, read)
+        return mapOf("ok" to true, "updated" to updated)
+    }
+
+    private fun recordDelete(a: JSONObject): Map<String, Any?> {
+        val ids = ArrayList<Long>()
+        a.optJSONArray("ids")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val v = arr.optLong(i, -1L)
+                if (v > 0) ids.add(v)
+            }
+        }
+        if (ids.isEmpty() && a.has("id")) {
+            val id = a.long("id", 0L)
+            if (id > 0) ids.add(id)
+        }
+        if (ids.isNotEmpty()) return mapOf("ok" to true, "deleted" to recordSink.delete(ids))
+        val deleted = recordSink.deleteWhere(
+            pkg = a.str("pkg").takeIf { it.isNotBlank() },
+            type = a.str("type").takeIf { it.isNotBlank() },
+            before = if (a.has("before")) a.long("before", 0L) else null,
+        )
+        return mapOf("ok" to true, "deleted" to deleted)
+    }
+
+    private fun recordExport(a: JSONObject): Map<String, Any?> {
+        val q = RecordQuery.fromJson(a).copy(limit = a.int("limit", 500).coerceIn(1, 5000), offset = 0)
+        val format = if (a.str("format", "json").lowercase() == "jsonl") "jsonl" else "json"
+        val content = if (format == "jsonl") recordSink.exportJsonl(q) else recordSink.exportJson(q)
+        val count = if (format == "jsonl") {
+            content.lines().count { it.isNotBlank() }
+        } else {
+            try { org.json.JSONArray(content).length() } catch (t: Throwable) { 0 }
+        }
+        return mapOf("ok" to true, "format" to format, "content" to content, "count" to count)
+    }
+
+    // ---- DEX browser & smali (M9) ------------------------------------------------
+
+    private fun apkPaths(pkg: String): List<String> {
+        requirePkg(pkg)
+        val info = try {
+            appContext.packageManager.getPackageInfo(pkg, 0)
+        } catch (t: Throwable) {
+            throw CoreException("APP_NOT_FOUND", "package not installed: $pkg")
+        }
+        val ai = info.applicationInfo ?: throw CoreException("APP_NOT_FOUND", "no applicationInfo for $pkg")
+        val out = ArrayList<String>()
+        ai.sourceDir?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        ai.splitSourceDirs?.filter { it.isNotBlank() && it !in out }?.let { out.addAll(it) }
+        return out
+    }
+
+    private fun dexFiles(pkg: String): Map<String, Any?> {
+        val apks = ArrayList<Map<String, Any?>>()
+        for (path in apkPaths(pkg)) {
+            val dexes = ArrayList<Map<String, Any?>>()
+            runCatching {
+                java.util.zip.ZipFile(path).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val e = entries.nextElement()
+                        if (!e.isDirectory && e.name.matches(Regex("classes\\d*\\.dex"))) {
+                            dexes.add(mapOf("name" to e.name, "size" to e.size))
+                        }
+                    }
+                }
+            }
+            dexes.sortBy { it["name"] as String }
+            apks.add(mapOf("path" to path, "name" to File(path).name, "dexes" to dexes))
+        }
+        return mapOf("pkg" to pkg, "apks" to apks)
+    }
+
+    private fun dexParse(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val apks = apkPaths(pkg)
+        val apk = a.str("apk").takeIf { it.isNotBlank() } ?: apks.firstOrNull()
+            ?: throw CoreException("APP_NOT_FOUND", "no apk for $pkg")
+        if (apk !in apks) throw CoreException("INVALID_ARGUMENT", "apk is not part of $pkg")
+        val file = a.str("file").takeIf { it.isNotBlank() } ?: "classes.dex"
+        if (!file.matches(Regex("classes\\d*\\.dex"))) throw CoreException("INVALID_ARGUMENT", "invalid dex name: $file")
+        val bytes = try {
+            java.util.zip.ZipFile(apk).use { zip ->
+                val e = zip.getEntry(file) ?: throw CoreException("DEX_NOT_FOUND", "$file not found in ${File(apk).name}")
+                zip.getInputStream(e).use { it.readBytes() }
+            }
+        } catch (e: CoreException) {
+            throw e
+        } catch (t: Throwable) {
+            throw CoreException("DEX_READ_FAILED", t.message ?: "failed to read $file")
+        }
+        val dex = try {
+            DexParser.parse(bytes)
+        } catch (t: Throwable) {
+            throw CoreException("DEX_PARSE_FAILED", t.message ?: "invalid dex file")
+        }
+        val query = a.str("query").trim().lowercase()
+        val limit = a.int("limit", 100).coerceIn(1, 300)
+        val filtered = if (query.isEmpty()) dex.classes else dex.classes.filter {
+            it.javaName.lowercase().contains(query) || it.descriptor.lowercase().contains(query)
+        }
+        val page = filtered.take(limit)
+        val classes = page.map { c ->
+            mapOf(
+                "descriptor" to c.descriptor,
+                "javaName" to c.javaName,
+                "simpleName" to c.simpleName,
+                "packageName" to c.packageName,
+                "superclass" to c.superclass,
+                "accessFlags" to c.accessFlags,
+                "isInterface" to c.isInterface,
+                "methodCount" to c.methods.size,
+                "fieldCount" to c.fields.size,
+                "methods" to c.methods.map { m ->
+                    mapOf("name" to m.name, "descriptor" to m.descriptor, "accessFlags" to m.accessFlags, "static" to ((m.accessFlags and 0x8) != 0))
+                },
+                "fields" to c.fields.map { f ->
+                    mapOf("name" to f.name, "descriptor" to f.descriptor, "accessFlags" to f.accessFlags, "static" to ((f.accessFlags and 0x8) != 0))
+                },
+            )
+        }
+        return mapOf(
+            "ok" to true,
+            "pkg" to pkg,
+            "apk" to apk,
+            "file" to file,
+            "totalClasses" to dex.classes.size,
+            "totalMethods" to dex.methodCount,
+            "matched" to filtered.size,
+            "returned" to page.size,
+            "truncated" to (filtered.size > page.size),
+            "classes" to classes,
+        )
+    }
+
+    private fun smaliParse(text: String): Map<String, Any?> {
+        val hook = SmaliParser.parse(text)
+            ?: throw CoreException("SMALI_INVALID", "无法从文本中解析出类/方法/字段引用", "示例：Lcom/demo/A;->check(Ljava/lang/String;)Z 或 Lcom/demo/A;->count:I")
+        return mapOf("ok" to true, "hook" to hook.toJson().toMap())
+    }
+
+    // ---- network capture helpers (M9) ----------------------------------------------
+
+    private fun onNetEvent(pkg: String, pid: Int, script: String, payload: JSONObject) {
+        val id = netSeq.incrementAndGet()
+        val body = payload.optString("body", "").take(MAX_NET_BODY)
+        val ev = JSONObject().apply {
+            put("id", id)
+            put("pkg", pkg)
+            put("pid", pid)
+            put("script", script)
+            put("subType", payload.optString("subType", ""))
+            put("source", payload.optString("source", ""))
+            put("method", payload.optString("method", ""))
+            put("url", payload.optString("url", "").take(4000))
+            put("headers", payload.optString("headers", "").take(4000))
+            put("status", payload.optString("status", ""))
+            put("time", System.currentTimeMillis())
+            put("bodySize", body.length)
+            put("hasBody", body.isNotEmpty())
+            put("sessionId", pkg)
+        }
+        synchronized(netEvents) {
+            netEvents.add(ev)
+            while (netEvents.size > MAX_NET_EVENTS) {
+                val old = netEvents.removeAt(0)
+                netBodies.remove(old.optLong("id"))
+            }
+        }
+        if (body.isNotEmpty()) netBodies[id] = body
+        eventBus.emit("net", ev.toMap())
+    }
+
+    private fun netCaptureSet(pkg: String, on: Boolean): Map<String, Any?> {
+        requirePkg(pkg)
+        if (on) netCapture.add(pkg) else netCapture.remove(pkg)
+        val reload = runtime.reloadScripts(pkg, listOf(ScriptNames.GENERATED))
+        engineLog.info("net capture ${if (on) "started" else "stopped"} for $pkg", pkg)
+        return mapOf("ok" to true, "pkg" to pkg, "capturing" to on, "reload" to reload)
+    }
+
+    private fun netList(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").ifBlank { a.str("sessionId") }.takeIf { it.isNotBlank() }
+        val afterId = a.long("afterId", 0L)
+        val limit = a.int("limit", 100).coerceIn(1, 500)
+        val all = synchronized(netEvents) { netEvents.map { JSONObject(it.toString()) } }
+            .filter { pkg == null || it.optString("pkg") == pkg }
+            .sortedBy { it.optLong("id") }
+            .filter { it.optLong("id") > afterId }
+        val page = all.take(limit)
+        val nextAfterId = if (all.size > limit && page.isNotEmpty()) page.last().optLong("id") else null
+        return mapOf(
+            "items" to page.map { it.toMap() },
+            "total" to all.size,
+            "returned" to page.size,
+            "hasMore" to (all.size > limit),
+            "nextAfterId" to nextAfterId,
+        )
+    }
+
+    private fun netBody(a: JSONObject): Map<String, Any?> {
+        val id = a.long("id", 0L)
+        val body = netBodies[id] ?: throw CoreException("NOT_FOUND", "net body not found for id=$id")
+        val offset = a.int("offset", 0).coerceAtLeast(0)
+        val length = a.int("length", 0)
+        val total = body.length
+        if (offset >= total) {
+            return mapOf("ok" to true, "id" to id, "offset" to offset, "length" to 0, "total" to total, "part" to "", "content" to "", "hasMore" to false)
+        }
+        val end = if (length > 0) minOf(total, offset + length) else total
+        val part = body.substring(offset, end)
+        return mapOf(
+            "ok" to true, "id" to id, "offset" to offset, "length" to part.length, "total" to total,
+            "part" to part, "content" to part, "hasMore" to (end < total),
+        )
+    }
+
+    // ---- export / import / diagnostics (M9) -----------------------------------------
+
+    private fun configExport(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").takeIf { it.isNotBlank() }
+        val apps = if (pkg != null) {
+            requirePkg(pkg)
+            configStore.getAppConfig(pkg)?.let { listOf(it.toJson().toMap()) } ?: emptyList()
+        } else {
+            configStore.listAppConfigs().map { it.toJson().toMap() }
+        }
+        val out = mapOf(
+            "ok" to true,
+            "schema" to "andhook-config/0.2",
+            "exportedAt" to System.currentTimeMillis(),
+            "settings" to settings.toJson().toMap(),
+            "apps" to apps,
+        )
+        return out
+    }
+
+    private fun configImport(a: JSONObject): Map<String, Any?> {
+        val raw: JSONObject = when {
+            a.has("data") && a.opt("data") is JSONObject -> a.optJSONObject("data")!!
+            a.has("json") -> JSONObject(a.str("json"))
+            a.has("data") && a.opt("data") is String -> JSONObject(a.str("data"))
+            else -> throw CoreException("INVALID_ARGUMENT", "configImport requires data (object/string) or json")
+        }
+        val mode = if (a.str("mode", "merge").lowercase() == "replace") "replace" else "merge"
+        val importedApps = ArrayList<AppConfig>()
+        raw.optJSONArray("apps")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val cfg = AppConfig.fromJson(o)
+                if (ScriptNames.validPkg(cfg.pkg)) importedApps.add(cfg)
+            }
+        }
+        if (mode == "replace") {
+            for (existing in configStore.listAppConfigs()) {
+                if (importedApps.none { it.pkg == existing.pkg }) {
+                    configStore.deleteAppConfig(existing.pkg)
+                    runtime.unloadAllFromSessions(existing.pkg)
+                }
+            }
+        }
+        for (cfg in importedApps) {
+            configStore.saveAppConfig(cfg.copy(updatedAt = System.currentTimeMillis()))
+            runtime.reloadScripts(cfg.pkg, null)
+        }
+        raw.optJSONObject("settings")?.let { st ->
+            val patch = JSONObject(st.toString())
+            applySettings(patch)
+        }
+        emitStatus()
+        return mapOf("ok" to true, "mode" to mode, "appsImported" to importedApps.size, "packages" to importedApps.map { it.pkg })
+    }
+
+    private fun diagRun(check: String): Map<String, Any?> {
+        val items = ArrayList<Map<String, Any?>>()
+        when (check) {
+            "server" -> {
+                val info = serverManager.serverInfo
+                val emb = serverManager.embedded
+                items.add(mapOf("name" to "injectMode", "ok" to true, "detail" to info.mode))
+                items.add(mapOf("name" to "connected", "ok" to info.connected, "detail" to "${info.activeAddress.ifBlank { serverManager.currentAddress() }} ${info.lastError}".trim()))
+                items.add(mapOf("name" to "embedded", "ok" to emb.running, "detail" to if (emb.running) "pid=${emb.pid} port=${emb.port}" else emb.lastError.ifBlank { "未运行" }))
+                items.add(mapOf("name" to "clientVersion", "ok" to info.clientVersion.isNotBlank(), "detail" to info.clientVersion))
+            }
+            "su" -> {
+                val root = su.isRootAvailable()
+                val id = if (root) runCatching { su.run(RootCommands.id(), timeoutSec = 5) }.getOrNull() else null
+                items.add(mapOf("name" to "root", "ok" to root, "detail" to if (root) "su available" else "su not available"))
+                items.add(mapOf("name" to "uid", "ok" to (id?.ok == true), "detail" to (id?.output?.trim()?.take(80) ?: "")))
+            }
+            "frida_version" -> {
+                val client = runCatching { engine.clientVersion() }.getOrDefault("")
+                val server = serverManager.serverInfo.version
+                items.add(mapOf("name" to "client", "ok" to client.isNotBlank(), "detail" to client))
+                items.add(mapOf("name" to "server", "ok" to server.isNotBlank(), "detail" to server))
+                items.add(mapOf("name" to "compatible", "ok" to (client.isNotBlank() && server.isNotBlank() && FridaCompat.isCompatible(client, server)), "detail" to "major versions must match"))
+                items.add(mapOf("name" to "native", "ok" to com.andhook.app.core.frida.FridaNative.isAvailable(), "detail" to com.andhook.app.core.frida.FridaNative.lastError()))
+            }
+            "conflicts" -> {
+                val procs = runCatching { runtime.listProcesses() }.getOrDefault(emptyList())
+                val names = procs.map { it.name }
+                val known = listOf("frida-server", "frida-helper", "re.frida.server")
+                for (k in known) {
+                    val hits = names.filter { it.contains(k) }
+                    items.add(mapOf("name" to "process:$k", "ok" to hits.isEmpty(), "detail" to if (hits.isEmpty()) "not running" else hits.take(3).joinToString(",")))
+                }
+                val magisk = File("/sbin/.magisk").exists() || File("/data/adb/magisk").exists()
+                items.add(mapOf("name" to "magisk", "ok" to true, "detail" to if (magisk) "detected" else "not detected"))
+                val fridaTmp = File(RootCommands.DIR).exists()
+                items.add(mapOf("name" to "fridaDir", "ok" to true, "detail" to if (fridaTmp) RootCommands.DIR else "absent"))
+                val xposed = listOf("/system/framework/XposedBridge.jar", "/system/lib/libxposed_art.so", "/system/lib64/libxposed_art.so").filter { File(it).exists() }
+                items.add(mapOf("name" to "xposed", "ok" to xposed.isEmpty(), "detail" to if (xposed.isEmpty()) "not detected" else xposed.joinToString(",")))
+                val otherPorts = listOf(27042, 27043, 8888).filter { p -> runCatching { java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", p), 120); true } }.getOrDefault(false) }
+                items.add(mapOf("name" to "ports", "ok" to true, "detail" to if (otherPorts.isEmpty()) "none" else otherPorts.joinToString(",")))
+            }
+            else -> throw CoreException("INVALID_ARGUMENT", "unknown check: $check", "支持 server | su | frida_version | conflicts")
+        }
+        val ok = items.all { it["ok"] == true }
+        return mapOf("ok" to ok, "check" to check, "items" to items, "time" to System.currentTimeMillis())
+    }
+
+    private fun deviceInfo(): Map<String, Any?> {
+        val pkgInfo = runCatching {
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+        }.getOrNull()
+        return mapOf(
+            "ok" to true,
+            "manufacturer" to android.os.Build.MANUFACTURER,
+            "brand" to android.os.Build.BRAND,
+            "model" to android.os.Build.MODEL,
+            "device" to android.os.Build.DEVICE,
+            "androidVersion" to android.os.Build.VERSION.RELEASE,
+            "sdkInt" to android.os.Build.VERSION.SDK_INT,
+            "abis" to android.os.Build.SUPPORTED_ABIS.toList(),
+            "primaryAbi" to (android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: ""),
+            "supported" to (android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a")),
+            "root" to runCatching { su.isRootAvailable() }.getOrDefault(false),
+            "fridaVersion" to runCatching { engine.clientVersion() }.getOrDefault(""),
+            "appVersionName" to (pkgInfo?.versionName ?: ""),
+            "appVersionCode" to (if (android.os.Build.VERSION.SDK_INT >= 28) pkgInfo?.longVersionCode ?: 0L else (pkgInfo?.versionCode ?: 0).toLong()),
+        )
+    }
+
+    // ---- status ------------------------------------------------------------------
+
+    internal fun mcpStatusMap(): Map<String, Any?> = mapOf(
+        "running" to mcpServer.isRunning,
+        "port" to if (mcpServer.isRunning) mcpServer.port else settings.mcpPort,
+        "configuredPort" to settings.mcpPort,
+        "lan" to settings.mcpLan,
+        "enabled" to settings.mcpEnabled,
+        "toolCount" to mcpTools.count(),
+        "tokenFingerprint" to Auth.fingerprint(settings.mcpToken),
+        "requests" to mcpServer.requestCount,
+        "authFailures" to mcpServer.authFailureCount,
+        "version" to McpRouter.APP_VERSION,
+        "protocolVersion" to McpRouter.PROTOCOL_PREFERRED,
+        "supportedProtocols" to McpRouter.SUPPORTED_PROTOCOLS,
+        "url" to "http://${if (settings.mcpLan) "<device-ip>" else "127.0.0.1"}:${if (mcpServer.isRunning) mcpServer.port else settings.mcpPort}/mcp",
+        "endpoint" to "127.0.0.1:${if (mcpServer.isRunning) mcpServer.port else settings.mcpPort}",
+    )
+
+    fun emitStatus() {
+        eventBus.emit("status", statusMap())
+    }
+
+    companion object {
+        private const val MAX_NET_EVENTS = 500
+        private const val MAX_NET_BODY = 256 * 1024
+    }
+
+    fun statusMap(): Map<String, Any?> = mapOf(
+        "injectMode" to serverManager.serverInfo.mode,
+        "server" to serverManager.serverMap(),
+        "embedded" to serverManager.embeddedMap(),
+        "mcp" to mcpStatusMap(),
+        "apps" to runtime.runtimesMap(),
+        "fridaVersion" to serverManager.serverInfo.clientVersion,
+        "serviceRunning" to true,
+    )
+}
