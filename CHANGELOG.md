@@ -2,6 +2,13 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.4] — 2026-12-21
+
+### Fixed
+
+- **Crash on extension page / testConnection**: `MethodChannel` replies are encoded with Flutter's `StandardMessageCodec`, which rejects `org.json.JSONObject`/`JSONArray`. `ExtensionCatalog.describe()` returned raw `JSONObject` values for object-type switches (e.g. `recordSettings`), crashing the main thread with `IllegalArgumentException: Unsupported value ... of type 'class org.json.JSONObject'`. `describe()` now converts values via `fromJsonValue`, `testConnection` returns a plain map, and `CorePlugin` sanitizes every method/event payload with `toChannelValue` before handing it to Flutter. Added `ChannelValueTest` (2 tests).
+- Bumped app/MCP version strings to `0.2.4` (`pubspec.yaml` 0.2.4+6).
+
 ## [0.2.3] — 2026-12-21
 
 ### Fixed
@@ -47,6 +54,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.4]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.4
 [0.2.3]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.3
 [0.2.2]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.2
 [0.2.1]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.1

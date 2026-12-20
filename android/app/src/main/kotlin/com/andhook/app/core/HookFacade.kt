@@ -175,7 +175,7 @@ class HookFacade(private val context: Context) {
 
         // ---- injection source (M1) --------------------------------------
         "setInjectMode" -> setInjectMode(a)
-        "testConnection" -> serverManager.testConnection(a.str("host", settings.host), a.int("port", settings.port))
+        "testConnection" -> serverManager.testConnection(a.str("host", settings.host), a.int("port", settings.port)).toMap()
         "startEmbedded" -> {
             val result = serverManager.startEmbedded()
             runtime.resetSessions("")
