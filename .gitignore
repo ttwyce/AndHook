@@ -11,3 +11,4 @@ build/
 .vscode/
 *.iml
 .DS_Store
+.superpowers/
