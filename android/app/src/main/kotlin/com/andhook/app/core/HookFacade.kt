@@ -190,6 +190,21 @@ class HookFacade(private val context: Context) {
         "appClearFuse" -> runtime.clearFuse(a.str("pkg"))
         "appPid" -> appPid(a.str("pkg"))
 
+        // ---- hook configs (M6) ------------------------------------------
+        "hookList" -> hookList(a.str("pkg"))
+        "hookGet" -> mapOf("pkg" to a.str("pkg"), "hook" to hookGet(a.str("pkg"), a.str("id")).toJson().toMap())
+        "hookAdd", "hookCreate" -> hookAdd(a)
+        "hookUpdate", "hookEdit" -> hookUpdate(a)
+        "hookDelete", "hookRemove" -> hookDelete(a.str("pkg"), a.str("id"))
+        "hookToggle" -> hookToggle(a.str("pkg"), a.str("id"), a.bool("enable", true))
+        "hookExportJs" -> hookExportJs(a.str("pkg"))
+
+        // ---- extensions (M7) --------------------------------------------
+        "extensionGet" -> extensionGet(a.str("pkg"))
+        "extensionPatch", "extensionSet" -> extensionPatch(a)
+        "extensionOptions" -> extensionOptions(a.str("pkg"))
+        "extensionReset" -> extensionReset(a.str("pkg"))
+
         // ---- scripts (M3) -----------------------------------------------
         "listScripts" -> mapOf("pkg" to a.str("pkg"), "scripts" to scriptMaps(a.str("pkg")))
         "scriptGet" -> scriptGet(a.str("pkg"), a.str("name"))
@@ -365,6 +380,146 @@ class HookFacade(private val context: Context) {
             "subPids" to pids.drop(1),
             "attached" to runtime.sessionPids(pkg).toList(),
         )
+    }
+
+    // ---- hook config helpers (M6) ---------------------------------------------
+
+    private fun requirePkg(pkg: String) {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+    }
+
+    private fun cfgOrNew(pkg: String): AppConfig {
+        requirePkg(pkg)
+        val label = appRepo.labelOf(pkg)
+        return configStore.getAppConfig(pkg) ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+    }
+
+    private fun saveCfgAndReload(pkg: String, cfg: AppConfig): Map<String, Any?> {
+        val saved = configStore.saveAppConfig(cfg.copy(updatedAt = System.currentTimeMillis()))
+        val reload = runtime.reloadScripts(pkg, listOf(ScriptNames.GENERATED))
+        return mapOf("config" to saved.toJson().toMap(), "reload" to reload)
+    }
+
+    private fun hookFields(a: JSONObject): JSONObject = a.optJSONObject("hook") ?: a
+
+    private fun hookList(pkg: String): Map<String, Any?> {
+        requirePkg(pkg)
+        val cfg = configStore.getAppConfig(pkg)
+        val hooks = cfg?.hooks?.map { it.toJson().toMap() } ?: emptyList()
+        return mapOf("pkg" to pkg, "hooks" to hooks, "count" to hooks.size)
+    }
+
+    private fun hookGet(pkg: String, id: String): com.andhook.app.core.model.HookConfig {
+        requirePkg(pkg)
+        if (id.isBlank()) throw CoreException("INVALID_ARGUMENT", "hook id is required")
+        val cfg = configStore.getAppConfig(pkg) ?: throw CoreException("APP_NOT_CONFIGURED", "no app config for $pkg")
+        return cfg.hooks.firstOrNull { it.id == id }
+            ?: throw CoreException("HOOK_NOT_FOUND", "hook not found: $id")
+    }
+
+    private fun hookAdd(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val cfg = cfgOrNew(pkg)
+        val fields = hookFields(a)
+        var hook = com.andhook.app.core.model.HookConfig.fromJson(fields).normalized()
+        if (hook.id.isBlank() || cfg.hooks.any { it.id == hook.id }) {
+            hook = hook.copy(id = com.andhook.app.core.model.HookConfig.newId())
+        }
+        val hooks = cfg.hooks.toMutableList()
+        hooks.add(hook)
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "hook" to hook.toJson().toMap()) + saved
+    }
+
+    private fun hookUpdate(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val id = a.str("id")
+        val current = hookGet(pkg, id)
+        val cfg = cfgOrNew(pkg)
+        val merged = current.toJson()
+        val patch = hookFields(a)
+        val keys = patch.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k == "id" || k == "pkg" || k == "hook") continue
+            merged.put(k, patch.opt(k))
+        }
+        val updated = com.andhook.app.core.model.HookConfig.fromJson(merged).normalized().copy(id = current.id)
+        val hooks = cfg.hooks.map { if (it.id == current.id) updated else it }
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "hook" to updated.toJson().toMap()) + saved
+    }
+
+    private fun hookDelete(pkg: String, id: String): Map<String, Any?> {
+        val current = hookGet(pkg, id)
+        val cfg = cfgOrNew(pkg)
+        val hooks = cfg.hooks.filter { it.id != current.id }
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "deleted" to id) + saved
+    }
+
+    private fun hookToggle(pkg: String, id: String, enable: Boolean): Map<String, Any?> {
+        val current = hookGet(pkg, id)
+        val cfg = cfgOrNew(pkg)
+        val updated = current.copy(enable = enable)
+        val hooks = cfg.hooks.map { if (it.id == current.id) updated else it }
+        val saved = saveCfgAndReload(pkg, cfg.copy(hooks = hooks.toMutableList()))
+        return mapOf("ok" to true, "pkg" to pkg, "hook" to updated.toJson().toMap()) + saved
+    }
+
+    private fun hookExportJs(pkg: String): Map<String, Any?> {
+        requirePkg(pkg)
+        val cfg = configStore.getAppConfig(pkg) ?: throw CoreException("APP_NOT_CONFIGURED", "no app config for $pkg")
+        val code = generatedSource(cfg)
+        return mapOf(
+            "ok" to true, "pkg" to pkg, "code" to code, "length" to code.length,
+            "hookCount" to cfg.hooks.size, "enabledHooks" to cfg.hooks.count { it.enable },
+        )
+    }
+
+    // ---- extension helpers (M7) --------------------------------------------------
+
+    private fun extensionPayload(pkg: String, cfg: AppConfig, norm: JSONObject): Map<String, Any?> = mapOf(
+        "ok" to true,
+        "pkg" to pkg,
+        "extensions" to norm.toMap(),
+        "catalog" to com.andhook.app.core.hook.ExtensionCatalog.describe(norm),
+        "generated" to com.andhook.app.core.hook.ExtensionJs.generate(norm, settings).isNotBlank(),
+    )
+
+    private fun extensionGet(pkg: String): Map<String, Any?> {
+        val cfg = cfgOrNew(pkg)
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.normalize(cfg.extensions)
+        return extensionPayload(pkg, cfg, norm)
+    }
+
+    private fun extensionPatch(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        val cfg = cfgOrNew(pkg)
+        val patch = a.optJSONObject("patch") ?: a.optJSONObject("extensions") ?: a.optJSONObject("values")
+            ?: JSONObject(a.toString()).also { o -> o.remove("pkg"); o.remove("patch"); o.remove("extensions"); o.remove("values") }
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.patch(cfg.extensions, patch)
+        val saved = saveCfgAndReload(pkg, cfg.copy(extensions = norm))
+        return extensionPayload(pkg, cfg.copy(extensions = norm), norm) + mapOf("reload" to saved["reload"])
+    }
+
+    private fun extensionOptions(pkg: String): Map<String, Any?> {
+        val cfg = if (pkg.isNotBlank() && ScriptNames.validPkg(pkg)) configStore.getAppConfig(pkg) else null
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.normalize(cfg?.extensions)
+        val desc = com.andhook.app.core.hook.ExtensionCatalog.describe(norm)
+        return mapOf(
+            "groups" to desc["groups"],
+            "switches" to desc["switches"],
+            "supported" to desc["supported"],
+            "values" to desc["values"],
+        )
+    }
+
+    private fun extensionReset(pkg: String): Map<String, Any?> {
+        val cfg = cfgOrNew(pkg)
+        val norm = com.andhook.app.core.hook.ExtensionCatalog.normalize(JSONObject())
+        saveCfgAndReload(pkg, cfg.copy(extensions = JSONObject()))
+        return extensionPayload(pkg, cfg.copy(extensions = JSONObject()), norm)
     }
 
     // ---- script helpers -------------------------------------------------------

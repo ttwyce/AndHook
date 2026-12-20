@@ -363,15 +363,14 @@ class RuntimeManager(
                 eventBus.emit("record", saved.toMap())
             }
         }
-        // unload scripts that are no longer part of the bundle when doing a full reload
-        if (only == null) {
-            val wanted = bundles.map { it.name }.toSet()
-            for (name in session.scripts.keys.toList()) {
-                if (name !in wanted) {
-                    session.scripts.remove(name)?.let { old ->
-                        scriptIndex.remove(old)
-                        runCatching { engine.destroyScript(old) }
-                    }
+        // unload scripts that are no longer part of the bundle: full reload drops anything
+        // gone; a targeted reload only drops the named script(s) when they vanished
+        val wanted = bundles.map { it.name }.toSet()
+        for (name in session.scripts.keys.toList()) {
+            if (name !in wanted && (only == null || name in only)) {
+                session.scripts.remove(name)?.let { old ->
+                    scriptIndex.remove(old)
+                    runCatching { engine.destroyScript(old) }
                 }
             }
         }
