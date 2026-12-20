@@ -2,6 +2,7 @@ package com.andhook.app.core.hook
 
 import org.json.JSONArray
 import org.json.JSONObject
+import com.andhook.app.core.toMap
 
 /**
  * Extension catalog aligned with SimpleHook's extension page (DESIGN §3.3).
