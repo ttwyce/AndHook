@@ -100,11 +100,25 @@ class CorePlugin private constructor(
             // broadcast stream); keep exactly one bus registration.
             facade.eventBus.removeListener(listener)
             facade.eventBus.addListener(listener)
-            runCatching { sink?.success(mapOf("type" to "status", "data" to facade.statusMap())) }
+            pushInitialStatus(generation, facade)
             return
         }
         if (attempt < MAX_LISTEN_RETRIES) {
             mainHandler.postDelayed({ attachListener(generation, attempt + 1) }, LISTEN_RETRY_MS)
+        }
+    }
+
+    /**
+     * statusMap() may touch root/embedded checks (su); compute it on the facade queue,
+     * never on the main thread while EventChannel.onListen is running.
+     */
+    private fun pushInitialStatus(generation: Int, facade: HookFacade) {
+        callExecutor.execute {
+            val status = runCatching { facade.dispatch("getStatus", JSONObject()) }.getOrNull() ?: return@execute
+            mainHandler.post {
+                if (generation != listenGeneration) return@post
+                runCatching { sink?.success(mapOf("type" to "status", "data" to status)) }
+            }
         }
     }
 
