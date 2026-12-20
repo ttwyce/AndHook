@@ -68,6 +68,7 @@ class SettingsPage extends ConsumerWidget {
             _scriptSection(context, ref, s, settings),
             _recordSection(context, ref, s, settings),
             _mcpSection(context, ref, s, settings, status),
+            _toolsSection(context, ref, s, settings),
             _appearanceSection(context, ref, s, settings),
             _aboutSection(context, ref, s, status),
           ],
@@ -341,10 +342,42 @@ class SettingsPage extends ConsumerWidget {
             dense: true,
             title: Text(s.mcpEnabled),
             subtitle: Text(
-                '${mcp?.running == true ? s.mcpRunning : s.mcpStopped} · ${s.mcpTools}: ${mcp?.toolCount ?? 0}'),
+                '${mcp?.running == true ? s.mcpRunning : s.mcpStopped} · ${s.mcpTools}: ${mcp?.toolCount ?? 0} · :${mcp?.port ?? settings.mcpPort}'),
             value: settings.mcpEnabled,
             onChanged: (v) => _patch(context, ref, (c) => c.copyWith(mcpEnabled: v)),
           ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: Row(children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.play_arrow, size: 18),
+                  label: Text(s.t('启动 MCP', 'Start MCP')),
+                  onPressed: () => _invoke(context, ref, 'mcpStart', {
+                    'port': settings.mcpPort,
+                    'lan': settings.mcpLan,
+                  }),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.stop, size: 18),
+                  label: Text(s.t('停止 MCP', 'Stop MCP')),
+                  onPressed: () => _invoke(context, ref, 'mcpStop', {}),
+                ),
+              ),
+            ]),
+          ),
+          if (mcp != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              child: Text(
+                '${mcp.running ? 'http://127.0.0.1:${mcp.port}/mcp' : s.mcpStopped} · requests ${mcp.requests}'
+                '${mcp.tokenFingerprint.isNotEmpty ? ' · token fp ${mcp.tokenFingerprint}' : ''}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
           ListTile(
             dense: true,
             title: Text(s.port),
@@ -410,6 +443,150 @@ class SettingsPage extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _toolsSection(BuildContext context, WidgetRef ref, S s, Settings settings) {
+    return SectionCard(
+      title: s.t('工具与数据', 'Tools & data'),
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(children: [
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.info_outline),
+          title: Text(s.t('设备信息', 'Device info')),
+          onTap: () async {
+            final r = await _invoke(context, ref, 'deviceInfo', {});
+            if (r is Map && context.mounted) {
+              await showDialog<void>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text(s.t('设备信息', 'Device info')),
+                  content: SizedBox(width: double.maxFinite, child: MonoBlock(prettyJson(jsonEncode(r)), maxHeight: 360)),
+                  actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(s.close))],
+                ),
+              );
+            }
+          },
+        ),
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.health_and_safety_outlined),
+          title: Text(s.t('运行诊断', 'Run diagnostics')),
+          subtitle: Text(s.t('server / su / frida_version / conflicts', 'server / su / frida_version / conflicts')),
+          onTap: () async {
+            final check = await showModalBottomSheet<String>(
+              context: context,
+              showDragHandle: true,
+              builder: (ctx) => ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final c in ['server', 'su', 'frida_version', 'conflicts'])
+                    ListTile(title: Text(c), onTap: () => Navigator.pop(ctx, c)),
+                ],
+              ),
+            );
+            if (check == null || !context.mounted) return;
+            final r = await _invoke(context, ref, 'diagRun', {'check': check});
+            if (r is Map && context.mounted) {
+              await showDialog<void>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text('diag: $check'),
+                  content: SizedBox(width: double.maxFinite, child: MonoBlock(prettyJson(jsonEncode(r)), maxHeight: 380)),
+                  actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(s.close))],
+                ),
+              );
+            }
+          },
+        ),
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.ios_share),
+          title: Text(s.t('导出配置 JSON', 'Export config JSON')),
+          onTap: () async {
+            final r = await _invoke(context, ref, 'configExport', {});
+            if (r is Map && context.mounted) {
+              final text = const JsonEncoder.withIndent('  ').convert(r);
+              await showDialog<void>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text(s.t('导出配置', 'Export config')),
+                  content: SizedBox(width: double.maxFinite, child: MonoBlock(text, maxHeight: 360)),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx), child: Text(s.close)),
+                    FilledButton.icon(
+                      icon: const Icon(Icons.copy, size: 18),
+                      label: Text(s.copy),
+                      onPressed: () async {
+                        await Clipboard.setData(ClipboardData(text: text));
+                        if (ctx.mounted) showSnack(ctx, s.copied);
+                      },
+                    ),
+                  ],
+                ),
+              );
+            }
+          },
+        ),
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.download_outlined),
+          title: Text(s.t('导入配置 JSON', 'Import config JSON')),
+          onTap: () async {
+            final ctrl = TextEditingController();
+            final ok = await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: Text(s.t('导入配置', 'Import config')),
+                content: SizedBox(
+                  width: double.maxFinite,
+                  child: TextField(
+                    controller: ctrl,
+                    maxLines: 10,
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                    decoration: InputDecoration(hintText: '{"schema":"andhook-config/0.2",...}', border: const OutlineInputBorder()),
+                  ),
+                ),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(s.cancel)),
+                  FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text('merge')),
+                  FilledButton(
+                    style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error),
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: const Text('replace'),
+                  ),
+                ],
+              ),
+            );
+            if (ok != true || ctrl.text.trim().isEmpty || !context.mounted) return;
+            final replace = !ctrl.text.contains('"mode": "merge"') && ctrl.text.trim().startsWith('{');
+            try {
+              final parsed = jsonDecode(ctrl.text);
+              if (parsed is! Map) throw const FormatException('需要 JSON 对象');
+              // merge by default; long-press style explicit choice via confirm below
+              final doReplace = await confirmDialog(
+                context,
+                s.t('以 replace 模式导入？', 'Import in replace mode?'),
+                message: s.t('replace 会删除未包含在导入数据中的应用配置；选择“取消”则按 merge 合并。', 'replace removes app configs not present in the import; Cancel = merge.'),
+                destructive: true,
+              );
+              if (!context.mounted) return;
+              final r = await _invoke(context, ref, 'configImport', {
+                'data': Map<String, dynamic>.from(parsed),
+                'mode': doReplace ? 'replace' : 'merge',
+              });
+              if (r != null && context.mounted) {
+                showSnack(context, '${s.saved}: ${(r as Map)['appsImported'] ?? 0} apps');
+                await ref.read(settingsProvider.notifier).reload();
+              }
+            } catch (e) {
+              if (context.mounted) showSnack(context, 'JSON 解析失败: $e');
+            }
+            if (replace) {}
+          },
+        ),
+      ]),
     );
   }
 

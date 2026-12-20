@@ -91,7 +91,7 @@ class AppsNotifier extends AsyncNotifier<List<InstalledApp>> {
     final raw = await ref
         .read(bridgeProvider)
         .invoke('appList', {'includeSystem': includeSystem, 'limit': 500});
-    return asMapList(raw).map(InstalledApp.fromJson).toList();
+    return asMapList(asMap(raw)['apps']).map(InstalledApp.fromJson).toList();
   }
 
   Future<List<InstalledApp>> load({bool includeSystem = false}) =>

@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
+
 import 'package:material_ui/material_ui.dart';
 
 class EmptyState extends StatelessWidget {
@@ -167,4 +169,98 @@ String prettyJson(String raw) {
   } catch (_) {
     return raw;
   }
+}
+
+/// Confirmation dialog used for destructive actions (delete / clear / replace import).
+Future<bool> confirmDialog(
+  BuildContext context,
+  String title, {
+  String message = '',
+  bool destructive = false,
+}) async {
+  final scheme = Theme.of(context).colorScheme;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: message.isEmpty ? null : Text(message),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+        FilledButton(
+          style: destructive
+              ? FilledButton.styleFrom(backgroundColor: scheme.error, foregroundColor: scheme.onError)
+              : null,
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('确定'),
+        ),
+      ],
+    ),
+  );
+  return ok == true;
+}
+
+Future<void> copyToClipboard(BuildContext context, String text) async {
+  await Clipboard.setData(ClipboardData(text: text));
+  if (context.mounted) showSnack(context, '已复制 / Copied');
+}
+
+String formatBytes(int n) {
+  if (n < 1024) return '$n B';
+  if (n < 1024 * 1024) return '${(n / 1024).toStringAsFixed(1)} KB';
+  return '${(n / 1024 / 1024).toStringAsFixed(2)} MB';
+}
+
+/// Converts a smali/JVM type descriptor to a Java type name.
+String descriptorToJavaType(String d) {
+  var dims = 0;
+  var i = 0;
+  while (i < d.length && d[i] == '[') {
+    dims++;
+    i++;
+  }
+  final rest = d.substring(i);
+  String base;
+  if (rest.startsWith('L') && rest.endsWith(';') && rest.length > 2) {
+    base = rest.substring(1, rest.length - 1).replaceAll('/', '.');
+  } else {
+    base = const {
+      'V': 'void',
+      'Z': 'boolean',
+      'B': 'byte',
+      'S': 'short',
+      'C': 'char',
+      'I': 'int',
+      'J': 'long',
+      'F': 'float',
+      'D': 'double',
+    }[rest] ??
+        rest;
+  }
+  return base + ('[]' * dims);
+}
+
+/// "(Ljava/lang/String;I)V" → "java.lang.String,int"
+String paramsFromMethodDescriptor(String desc) {
+  final start = desc.indexOf('(');
+  final end = desc.indexOf(')');
+  if (start < 0 || end <= start) return '';
+  final inner = desc.substring(start + 1, end);
+  final out = <String>[];
+  var i = 0;
+  while (i < inner.length) {
+    final s = i;
+    while (i < inner.length && inner[i] == '[') {
+      i++;
+    }
+    if (i >= inner.length) break;
+    if (inner[i] == 'L') {
+      final e = inner.indexOf(';', i);
+      if (e < 0) break;
+      i = e + 1;
+    } else {
+      i++;
+    }
+    out.add(descriptorToJavaType(inner.substring(s, i)));
+  }
+  return out.join(',');
 }

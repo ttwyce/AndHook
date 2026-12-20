@@ -1,7 +1,7 @@
 name: andhook
-description: "A new Flutter project."
+description: "AndHook — Frida hook manager with built-in MCP control plane."
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: ^3.14.3

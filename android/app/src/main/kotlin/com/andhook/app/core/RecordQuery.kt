@@ -12,6 +12,8 @@ data class RecordQuery(
     val marked: Boolean? = null,
     val script: String? = null,
     val afterId: Long? = null,
+    /** Only records with id > minId (forward cursor from MCP `afterId`). */
+    val minId: Long? = null,
     val limit: Int = 100,
     val offset: Int = 0,
     val orderDesc: Boolean = true,
@@ -34,7 +36,9 @@ data class RecordQuery(
             until = if (o.has("until") && !o.isNull("until")) o.long("until", 0L) else null,
             marked = if (o.has("marked") && !o.isNull("marked")) o.bool("marked") else null,
             script = o.str("script").ifBlank { null },
-            afterId = if (o.has("afterId") && !o.isNull("afterId")) o.long("afterId", 0L) else null,
+            afterId = if (o.has("afterId") && !o.isNull("afterId")) o.long("afterId", 0L)
+                else if (o.has("beforeId") && !o.isNull("beforeId")) o.long("beforeId", 0L) else null,
+            minId = if (o.has("minId") && !o.isNull("minId")) o.long("minId", 0L) else null,
             limit = o.int("limit", 100),
             offset = o.int("offset", 0),
             orderDesc = o.bool("desc", true),
@@ -128,6 +132,7 @@ object RecordSql {
             }
             args.add(it.toString())
         }
+        n.minId?.let { parts.add("id > ?"); args.add(it.toString()) }
         if (parts.isEmpty()) return Sql("1=1", emptyList())
         return Sql(parts.joinToString(" AND "), args)
     }

@@ -28,6 +28,12 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (c, s) => HookEditPage(
           pkg: s.pathParameters['pkg'] ?? '',
           hookId: s.uri.queryParameters['id'],
+          initialClassName: s.uri.queryParameters['className'] ?? '',
+          initialMethodName: s.uri.queryParameters['methodName'] ?? '',
+          initialParams: s.uri.queryParameters['params'] ?? '',
+          initialMode: int.tryParse(s.uri.queryParameters['mode'] ?? '') ?? 0,
+          initialFieldName: s.uri.queryParameters['fieldName'] ?? '',
+          initialFieldType: s.uri.queryParameters['fieldType'] ?? '',
         ),
       ),
       GoRoute(
@@ -37,7 +43,10 @@ final routerProvider = Provider<GoRouter>((ref) {
           name: s.uri.queryParameters['name'],
         ),
       ),
-      GoRoute(path: '/dex', builder: (c, s) => const DexBrowserPage()),
+      GoRoute(
+        path: '/dex',
+        builder: (c, s) => DexBrowserPage(initialPkg: s.uri.queryParameters['pkg'] ?? ''),
+      ),
       GoRoute(path: '/smali', builder: (c, s) => const SmaliPage()),
     ],
   );

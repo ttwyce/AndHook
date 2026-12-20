@@ -313,7 +313,7 @@ class HookFacade(private val context: Context) {
             applySettings(JSONObject().put("mcpEnabled", false))
             mapOf("ok" to true, "mcp" to mcpStatusMap())
         }
-        "mcpResetToken" -> {
+        "mcpResetToken", "resetMcpToken" -> {
             configStore.resetToken()
             settings = configStore.loadSettings()
             emitStatus()
@@ -806,7 +806,12 @@ class HookFacade(private val context: Context) {
         val q = RecordQuery.fromJson(a).copy(limit = a.int("limit", 500).coerceIn(1, 5000), offset = 0)
         val format = if (a.str("format", "json").lowercase() == "jsonl") "jsonl" else "json"
         val content = if (format == "jsonl") recordSink.exportJsonl(q) else recordSink.exportJson(q)
-        return mapOf("ok" to true, "format" to format, "content" to content)
+        val count = if (format == "jsonl") {
+            content.lines().count { it.isNotBlank() }
+        } else {
+            try { org.json.JSONArray(content).length() } catch (t: Throwable) { 0 }
+        }
+        return mapOf("ok" to true, "format" to format, "content" to content, "count" to count)
     }
 
     // ---- DEX browser & smali (M9) ------------------------------------------------

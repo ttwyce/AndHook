@@ -72,6 +72,21 @@ class RecordQueryTest {
     }
 
     @Test
+    fun beforeIdAliasAndMinIdCursors() {
+        val q = RecordQuery.fromJson(JSONObject().put("beforeId", 42L).put("limit", 20))
+        assertEquals(42L, q.afterId)
+        val w = RecordSql.where(q)
+        assertEquals("id < ?", w.sql)
+        assertEquals(listOf("42"), w.args)
+
+        val q2 = RecordQuery.fromJson(JSONObject().put("minId", 7L).put("desc", false))
+        assertEquals(7L, q2.minId)
+        assertFalse(q2.orderDesc)
+        assertEquals("id > ?", RecordSql.where(q2).sql)
+        assertEquals(listOf("7"), RecordSql.where(q2).args)
+    }
+
+    @Test
     fun selectOrdersAndPaginatesWithClampedLimits() {
         val sql = RecordSql.select(RecordQuery(pkg = "com.a", limit = 0, offset = -5))
         assertTrue(sql.sql.startsWith("SELECT ${RecordSql.COLUMNS} FROM records WHERE pkg = ? ORDER BY id DESC LIMIT ? OFFSET ?"))

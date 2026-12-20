@@ -232,7 +232,15 @@ class McpTools(
             put("beforeId", integer("游标：只返回 id 小于该值的记录", 0, Long.MAX_VALUE))
             put("afterId", integer("游标：只返回 id 大于该值的记录", 0, Long.MAX_VALUE))
             put("limit", integer("每页数量（默认 20，最大 100）", 1, 100))
-        })) { a -> call("recordList", clampLimit(a, 20, 100)) })
+        })) { a ->
+            val args = clampLimit(a, 20, 100)
+            if (a.has("afterId") && !a.has("beforeId")) {
+                args.remove("afterId")
+                val v = a.optLong("afterId", 0L)
+                if (v > 0) args.put("minId", v)
+            }
+            call("recordList", args)
+        })
         add(Tool("record_get", "记录详情", "单条记录详情（参数/结果/栈/extra）", schema(required = listOf("id"), props = {
             put("id", integer("记录 id", 1, Long.MAX_VALUE))
         })) { a -> call("recordGet", JSONObject().put("id", a.optLong("id"))).let { it ?: throw ToolException("NOT_FOUND", "record not found") } })
