@@ -3,6 +3,7 @@ package com.andhook.app
 import com.andhook.app.core.fromJsonValue
 import com.andhook.app.core.hook.ExtensionCatalog
 import com.andhook.app.core.toChannelValue
+import com.andhook.app.core.toMap
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
