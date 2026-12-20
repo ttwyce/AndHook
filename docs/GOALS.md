@@ -37,3 +37,20 @@
 - Ledger：`.superpowers/sdd/2026-12-21-andhook-v0.2/progress.md`，每完成一个任务记一行。
 - 每个任务：先写失败测试（RED）→ 最小实现（GREEN）→ 运行验证 → 立即 commit。
 - 本机无 Android SDK/Gradle：用本地 Flutter SDK 跑 `analyze`/`test`，用 `kotlinc + android.jar + junit` 跑纯 Kotlin 单测，用 gcc 对 JNI shim 做编译检查；APK 由 GitHub Actions 构建。
+## 完成状态（2026-12-21 收尾）
+
+| 里程碑 | 状态 | 验证 |
+|---|---|---|
+| M0 骨架 | ✅ | `flutter analyze` 0 issues；`flutter test` 16 passed |
+| M1 注入源 | ✅ | gcc `-fsyntax-only` 通过；ServerManager/SuManager 单测通过 |
+| M2 目标注入 | ✅ | RuntimeManager/TargetWatcher/FusePolicy 单测 + 应用列表/详情页 |
+| M3 脚本 | ✅ | ScriptManager 单测 + 脚本页/编辑页/模板 |
+| M4 记录 | ✅ | RecordSql/RecordQuery 单测 + 记录页/详情/导出 |
+| M5 MCP | ✅ | McpProtocolTest 19 项（真实 socket 端到端）+ 设置页 MCP 面板 + docs/MCP.md |
+| M6 HookConfig | ✅ | 生成器/Smali/值语法单测 + Hook 编辑页 + DEX/Smali 页 |
+| M7 扩展 | ✅ | ExtensionCatalog/ExtensionJs 单测 + 扩展 Tab |
+| M8 持久化 | ✅ | BootReceiver/Manifest/ConfigStore 落地 |
+| M9 工具 | ✅ | DexParser 单测 + 配置导入导出/诊断/抓包/net_* |
+| M10 收尾 | ✅ | fetch_frida.sh、ci.yml、release.yml、README、MCP.md、CHANGELOG；合并 main → push → tag `v0.2.0` 触发构建 |
+
+本地验证：Kotlin JVM 单测 **95 passed**（`/tmp/check_kotlin.sh`，kotlinc 2.5.0 + android.jar stub）；Flutter **analyze 0 issues / test 16 passed**；JNI gcc 语法检查通过；生成 JS 经 esbuild 校验。APK 由 GitHub Actions 构建。
