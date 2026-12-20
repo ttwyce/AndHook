@@ -1,0 +1,13 @@
+.dart_tool/
+.packages
+build/
+/android/.gradle/
+/android/local.properties
+/android/key.properties
+/android/app/keystore.jks
+*.apk
+*.aab
+.idea/
+.vscode/
+*.iml
+.DS_Store
