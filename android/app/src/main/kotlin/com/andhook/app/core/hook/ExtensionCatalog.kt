@@ -2,6 +2,7 @@ package com.andhook.app.core.hook
 
 import org.json.JSONArray
 import org.json.JSONObject
+import com.andhook.app.core.fromJsonValue
 import com.andhook.app.core.toMap
 
 /**
@@ -169,7 +170,7 @@ object ExtensionCatalog {
                 "description" to sw.description,
                 "supported" to sw.supported,
                 "options" to sw.options,
-                "value" to norm.opt(sw.key),
+                "value" to fromJsonValue(norm.opt(sw.key)),
                 "enabled" to isEnabled(norm, sw),
             )
         }

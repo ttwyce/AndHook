@@ -79,6 +79,39 @@ fun JSONObject.toMap(): Map<String, Any?> {
     return out
 }
 
+/**
+ * Recursively converts arbitrary values into types supported by Flutter's StandardMessageCodec
+ * (Map<String, Any?>, List, String, Boolean, Int/Long/Double, byte[]). In particular org.json
+ * objects/arrays are NOT supported and would crash the main-thread reply encoder.
+ */
+fun toChannelValue(v: Any?): Any? = when (v) {
+    null, JSONObject.NULL -> null
+    is JSONObject -> {
+        val out = LinkedHashMap<String, Any?>()
+        val it = v.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            out[k] = toChannelValue(v.opt(k))
+        }
+        out
+    }
+    is JSONArray -> {
+        val out = ArrayList<Any?>(v.length())
+        for (i in 0 until v.length()) out.add(toChannelValue(v.opt(i)))
+        out
+    }
+    is Map<*, *> -> {
+        val out = LinkedHashMap<String, Any?>()
+        for ((k, value) in v) out[k.toString()] = toChannelValue(value)
+        out
+    }
+    is Iterable<*> -> v.map { toChannelValue(it) }
+    is Boolean, is Int, is Long, is Double, is Float, is String -> v
+    is Number -> v.toDouble()
+    is ByteArray -> v
+    else -> v.toString()
+}
+
 fun JSONArray.toList(): List<Any?> {
     val out = ArrayList<Any?>(length())
     for (i in 0 until length()) out.add(fromJsonValue(opt(i)))

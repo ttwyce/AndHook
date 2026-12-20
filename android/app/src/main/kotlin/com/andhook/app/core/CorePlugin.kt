@@ -33,7 +33,8 @@ class CorePlugin private constructor(
     private var listenGeneration = 0
 
     private val listener: (Map<String, Any?>) -> Unit = { ev ->
-        mainHandler.post { runCatching { sink?.success(ev) } }
+        val safe = toChannelValue(ev)
+        mainHandler.post { runCatching { sink?.success(safe) } }
     }
 
     companion object {
@@ -63,7 +64,7 @@ class CorePlugin private constructor(
                 return@execute
             }
             try {
-                val r = facade.dispatch(call.method, args)
+                val r = toChannelValue(facade.dispatch(call.method, args))
                 mainHandler.post { result.success(r) }
             } catch (e: CoreException) {
                 mainHandler.post { result.error(e.code, e.message, e.hint) }
@@ -114,7 +115,7 @@ class CorePlugin private constructor(
      */
     private fun pushInitialStatus(generation: Int, facade: HookFacade) {
         callExecutor.execute {
-            val status = runCatching { facade.dispatch("getStatus", JSONObject()) }.getOrNull() ?: return@execute
+            val status = runCatching { toChannelValue(facade.dispatch("getStatus", JSONObject())) }.getOrNull() ?: return@execute
             mainHandler.post {
                 if (generation != listenGeneration) return@post
                 runCatching { sink?.success(mapOf("type" to "status", "data" to status)) }
