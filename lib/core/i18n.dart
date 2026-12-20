@@ -120,6 +120,8 @@ class S {
   String get aboutVersion => t('版本', 'Version');
   String get aboutFrida => t('frida-core 版本', 'frida-core version');
   String get github => t('GitHub 仓库', 'GitHub repository');
+  String get dexBrowser => t('DEX 浏览器', 'DEX browser');
+  String get smaliToConfig => t('Smali 转配置', 'Smali to config');
 
   // Common hints
   String get loading => t('加载中…', 'Loading…');
