@@ -29,6 +29,9 @@ class CorePlugin private constructor(
     @Volatile
     private var sink: EventChannel.EventSink? = null
 
+    /** Guards against stale retry callbacks after cancel/re-listen. Main-thread confined. */
+    private var listenGeneration = 0
+
     private val listener: (Map<String, Any?>) -> Unit = { ev ->
         mainHandler.post { runCatching { sink?.success(ev) } }
     }
@@ -36,6 +39,8 @@ class CorePlugin private constructor(
     companion object {
         const val METHOD_CHANNEL = "andhook/core"
         const val EVENT_CHANNEL = "andhook/events"
+        private const val LISTEN_RETRY_MS = 100L
+        private const val MAX_LISTEN_RETRIES = 100 // ~10s while HookCoreService starts
 
         fun attach(engine: FlutterEngine, context: Context) {
             val plugin = CorePlugin(context.applicationContext, engine.dartExecutor.binaryMessenger)
@@ -79,14 +84,32 @@ class CorePlugin private constructor(
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         sink = events
+        val generation = ++listenGeneration
+        attachListener(generation, 0)
+    }
+
+    /**
+     * The service (and its [HookCoreService.facade]) may still be starting when Flutter
+     * subscribes to the EventChannel. Retry briefly instead of silently losing all events.
+     */
+    private fun attachListener(generation: Int, attempt: Int) {
+        if (generation != listenGeneration) return
         val facade = HookCoreService.facade
         if (facade != null) {
+            // EventChannel may call onListen more than once (one per Dart listener on the
+            // broadcast stream); keep exactly one bus registration.
+            facade.eventBus.removeListener(listener)
             facade.eventBus.addListener(listener)
-            mainHandler.post { runCatching { events?.success(mapOf("type" to "status", "data" to facade.statusMap())) } }
+            runCatching { sink?.success(mapOf("type" to "status", "data" to facade.statusMap())) }
+            return
+        }
+        if (attempt < MAX_LISTEN_RETRIES) {
+            mainHandler.postDelayed({ attachListener(generation, attempt + 1) }, LISTEN_RETRY_MS)
         }
     }
 
     override fun onCancel(arguments: Any?) {
+        listenGeneration++
         sink = null
         HookCoreService.facade?.eventBus?.removeListener(listener)
     }

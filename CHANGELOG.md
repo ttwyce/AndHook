@@ -2,6 +2,13 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.1] — 2026-12-21
+
+### Fixed
+
+- **EventChannel listener race**: `CorePlugin.onListen` now retries for up to ~10 s while `HookCoreService` is still starting, instead of silently dropping all engine events when Flutter subscribes before the service `facade` exists. Also de-duplicates EventBus registrations when Dart has multiple listeners on the broadcast stream.
+- Bumped app/MCP version strings to `0.2.1` (`pubspec.yaml` 0.2.1+3).
+
 ## [0.2.0] — 2026-12-21
 
 First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
@@ -25,4 +32,5 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.1]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.1
 [0.2.0]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.0
