@@ -35,6 +35,9 @@ android {
         }
         externalNativeBuild {
             cmake {
+                // Only arm64-v8a ships in v0.2; restrict the CMake build so no other
+                // ABI tries to link the arm64-only libfrida-core.a.
+                abiFilters += listOf("arm64-v8a")
                 arguments += listOf("-DANDROID_STL=c++_static")
                 // AGP passes ANDROID_PLATFORM; keep the minimum at 26.
                 arguments += listOf("-DANDROID_PLATFORM=android-26")
