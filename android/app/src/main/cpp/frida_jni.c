@@ -281,12 +281,26 @@ JNIEXPORT jstring JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeInit
         int spins = 0;
         while (g_loop == NULL && spins++ < 2000) g_usleep(1000);
     }
+    (void) clazz;
     if (g_native_class == NULL) {
-        g_native_class = (jclass) (*env)->NewGlobalRef(env, clazz);
-        g_on_message = (*env)->GetStaticMethodID(env, clazz, "onNativeMessage", "(J[B[B)V");
-        if (g_on_message == NULL) (*env)->ExceptionClear(env);
-        g_on_detached = (*env)->GetStaticMethodID(env, clazz, "onNativeDetached", "(JI[B)V");
-        if (g_on_detached == NULL) (*env)->ExceptionClear(env);
+        jclass cls = (*env)->FindClass(env, "com/andhook/app/core/frida/FridaNative");
+        if (cls != NULL) {
+            g_native_class = (jclass) (*env)->NewGlobalRef(env, cls);
+            (*env)->DeleteLocalRef(env, cls);
+            g_on_message = (*env)->GetStaticMethodID(env, g_native_class, "onNativeMessage", "(J[B[B)V");
+            if (g_on_message == NULL) {
+                AH_LOGE("onNativeMessage method not found");
+                (*env)->ExceptionClear(env);
+            }
+            g_on_detached = (*env)->GetStaticMethodID(env, g_native_class, "onNativeDetached", "(JI[B)V");
+            if (g_on_detached == NULL) {
+                AH_LOGE("onNativeDetached method not found");
+                (*env)->ExceptionClear(env);
+            }
+        } else {
+            AH_LOGE("FridaNative class not found");
+            (*env)->ExceptionClear(env);
+        }
     }
     const char *version = frida_version_string();
     pthread_mutex_unlock(&g_lock);
