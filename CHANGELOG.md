@@ -2,6 +2,19 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.5] — 2026-12-21
+
+### Added
+
+- **Root activation detection**: `SuManager.rootStatus()` checks for a `su` binary, runs `id` through `su`, detects the root manager (Magisk / KernelSU / APatch) via `su -v`, caches results (briefly for failures), and reports `{active, suPresent, manager, reason, checkedAt}` in `getStatus`/`statusMap`. Added `refreshRoot`/`checkRoot` bridge methods, `deviceInfo.rootManager`/`rootReason`, richer `diagRun("su")` details, and a home status row with a one-tap re-check button. Added 2 Kotlin tests (`RootStatusTest`).
+- **App icons**: installed-app list and app detail header now render real launcher icons (64px PNG base64, LRU-cached in `AppRepository`). New custom AndHook launcher icon in all mipmap densities.
+
+### Changed
+
+- **Conservative defaults**: `autostart`, `autoAttach`, `autoRelaunch`, `autoAttachSubprocess`, `mcpEnabled`, `recordStack`, `recordBase64`, `recordHex` and the `recordSettings` extension switch now default to **off** (Dart + Kotlin aligned). Existing v0.2.4 configs are migrated once (`defaultsRev = 2`) so auto-enabled features are turned off; later user choices are preserved.
+- Notification copy no longer claims MCP/injection is running while the engine is only standing by.
+- Bumped app/MCP version strings to `0.2.5` (`pubspec.yaml` 0.2.5+7).
+
 ## [0.2.4] — 2026-12-21
 
 ### Fixed
@@ -54,6 +67,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.5]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.5
 [0.2.4]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.4
 [0.2.3]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.3
 [0.2.2]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.2

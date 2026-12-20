@@ -117,7 +117,7 @@ Map<String, dynamic> defaultExtensionMap() => <String, dynamic>{
         'recordSuccessfulResults': false,
       },
       'recordSettings': {
-        'enable': true,
+        'enable': false,
         'enableStack': true,
         'enableBase64': true,
         'enableHex': true,

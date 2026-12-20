@@ -13,6 +13,11 @@ import java.security.SecureRandom
  * Writes are atomic (tmp + rename) and guarded by a single lock.
  */
 class ConfigStore(val root: File, private val random: SecureRandom = SecureRandom()) {
+
+    companion object {
+        const val DEFAULTS_REV = 2
+    }
+
     private val settingsFile = File(root, "settings.json")
     private val appsDir = File(root, "apps")
     private val lock = Any()
@@ -23,14 +28,34 @@ class ConfigStore(val root: File, private val random: SecureRandom = SecureRando
     }
 
     fun loadSettings(): Settings = synchronized(lock) {
-        val parsed = if (settingsFile.exists()) {
-            runCatching { Settings.fromJson(JSONObject(settingsFile.readText())) }.getOrNull()
+        val raw = if (settingsFile.exists()) {
+            runCatching { JSONObject(settingsFile.readText()) }.getOrNull()
         } else null
-        val s = parsed ?: Settings()
+        val parsed = raw?.let { runCatching { Settings.fromJson(it) }.getOrNull() }
+        var s = parsed ?: Settings()
+        var dirty = raw == null
+        val rev = raw?.optInt("defaultsRev", 0) ?: 0
+        if (parsed != null && rev < DEFAULTS_REV) {
+            // v0.2.4 and earlier auto-enabled boot start, auto-attach, MCP and record helpers.
+            s = s.copy(
+                autostart = false,
+                autoAttach = false,
+                mcpEnabled = false,
+                recordStack = false,
+                recordBase64 = false,
+                recordHex = false,
+            )
+            dirty = true
+        }
+        if (s.extra.optInt("defaultsRev", 0) < DEFAULTS_REV) {
+            s.extra.put("defaultsRev", DEFAULTS_REV)
+            dirty = true
+        }
         if (!isValidToken(s.mcpToken)) {
             s.mcpToken = newToken()
-            writeAtomic(settingsFile, s.toJson().toString(2))
+            dirty = true
         }
+        if (dirty) writeAtomic(settingsFile, s.toJson().toString(2))
         s.normalized()
     }
 

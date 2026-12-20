@@ -41,6 +41,10 @@ class S {
   String get testConnection => t('测试连接', 'Test connection');
   String get host => t('主机', 'Host');
   String get port => t('端口', 'Port');
+  String get rootActive => t('Root 已激活', 'Root active');
+  String get rootInactive => t('Root 未激活', 'Root inactive');
+  String get rootRecheck => t('重新检测 Root', 'Re-check root');
+  String get rootChecking => t('正在检测 Root…', 'Checking root…');
 
   // App detail tabs
   String get tabHooks => t('Hook 配置', 'Hooks');

@@ -77,6 +77,26 @@ class _HomePageState extends ConsumerState<HomePage> {
     }
   }
 
+  Future<void> _recheckRoot() async {
+    final s = ref.read(stringsProvider);
+    try {
+      final r = asMap(await ref.read(bridgeProvider).invoke('refreshRoot'));
+      await ref.read(statusProvider.notifier).refresh();
+      if (!mounted) return;
+      final root = asMap(r['root']);
+      final active = root['active'] == true;
+      final manager = '${root['manager'] ?? ''}';
+      final reason = '${root['reason'] ?? ''}';
+      showSnack(
+          context,
+          active
+              ? '${s.rootActive}${manager.isNotEmpty ? ' · $manager' : ''}'
+              : '${s.rootInactive}${reason.isNotEmpty ? ' · $reason' : ''}');
+    } catch (e) {
+      if (mounted) showSnack(context, '$e');
+    }
+  }
+
   Future<void> _addByPackage() async {
     final ctrl = TextEditingController();
     final ok = await showDialog<bool>(
@@ -193,6 +213,15 @@ class _HomePageState extends ConsumerState<HomePage> {
     final embedded = status?.embedded.running == true;
     final mode = status?.injectMode ?? 'external';
     final mcpRunning = status?.mcp.running == true;
+    final root = status?.root;
+    final rootActive = root?.active == true;
+    final manager = root?.manager ?? '';
+    final reason = root?.reason ?? '';
+    final rootLabel = root == null
+        ? s.rootChecking
+        : rootActive
+            ? '${s.rootActive}${manager.isNotEmpty ? ' · $manager' : ''}'
+            : '${s.rootInactive}${reason.isNotEmpty ? ' · $reason' : ''}';
     return SectionCard(
       child: Row(
         children: [
@@ -218,8 +247,32 @@ class _HomePageState extends ConsumerState<HomePage> {
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.outline),
                 ),
+                const SizedBox(height: 3),
+                Row(
+                  children: [
+                    Icon(rootActive ? Icons.verified_user : Icons.gpp_maybe_outlined,
+                        size: 14, color: rootActive ? Colors.green : Colors.orange),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        rootLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: rootActive ? Colors.green : Colors.orange,
+                            fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
+          ),
+          IconButton(
+            tooltip: s.rootRecheck,
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.shield_outlined, size: 20),
+            onPressed: _recheckRoot,
           ),
           TextButton(onPressed: () => context.go('/settings'), child: Text(s.settings)),
         ],
@@ -251,7 +304,7 @@ class _HomePageState extends ConsumerState<HomePage> {
           final a = filtered[i];
           return ListTile(
             onTap: () => context.push('/app/${Uri.encodeComponent(a.pkg)}'),
-            leading: CircleAvatar(child: Text((a.label.isNotEmpty ? a.label : a.pkg).substring(0, 1).toUpperCase())),
+            leading: AppIcon(icon: a.icon, label: a.label.isNotEmpty ? a.label : a.pkg, size: 42),
             title: Row(
               children: [
                 Flexible(child: Text(a.label.isNotEmpty ? a.label : a.pkg, overflow: TextOverflow.ellipsis)),

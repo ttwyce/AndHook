@@ -3,7 +3,12 @@ package com.andhook.app.core.frida
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Build
+import android.util.Base64
+import android.util.LruCache
+import java.io.ByteArrayOutputStream
 
 /** Installed application lookup via PackageManager (DESIGN §3.1). */
 class AppRepository(private val context: Context) {
@@ -14,6 +19,7 @@ class AppRepository(private val context: Context) {
         val system: Boolean,
         val versionName: String,
         val uid: Int,
+        val icon: String = "",
     ) {
         fun toMap(): Map<String, Any?> = mapOf(
             "pkg" to pkg,
@@ -21,8 +27,11 @@ class AppRepository(private val context: Context) {
             "system" to system,
             "versionName" to versionName,
             "uid" to uid,
+            "icon" to icon,
         )
     }
+
+    private val iconCache = object : LruCache<String, String>(512) {}
 
     @Suppress("DEPRECATION")
     private fun allPackages(): List<android.content.pm.PackageInfo> = try {
@@ -36,6 +45,29 @@ class AppRepository(private val context: Context) {
         emptyList()
     }
 
+    private fun versionKey(pi: android.content.pm.PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+
+    /** Renders the app icon to a small PNG (base64) once per package version. */
+    private fun iconBase64(pm: PackageManager, pi: android.content.pm.PackageInfo): String {
+        val key = "${pi.packageName}@${versionKey(pi)}"
+        iconCache.get(key)?.let { return it }
+        val encoded = runCatching {
+            val ai = pi.applicationInfo ?: return@runCatching ""
+            val drawable = ai.loadIcon(pm)
+            val bmp = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, ICON_SIZE, ICON_SIZE)
+            drawable.draw(canvas)
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            bmp.recycle()
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
+        iconCache.put(key, encoded)
+        return encoded
+    }
+
     fun listInstalled(includeSystem: Boolean = false, limit: Int = 500): List<InstalledApp> {
         val pm = context.packageManager
         val selfPkg = context.packageName
@@ -47,11 +79,24 @@ class AppRepository(private val context: Context) {
             val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             if (isSystem && !includeSystem) continue
             val label = runCatching { ai.loadLabel(pm).toString() }.getOrDefault(pkg)
-            out.add(InstalledApp(pkg, label, isSystem, pi.versionName ?: "", ai.uid))
+            out.add(InstalledApp(pkg, label, isSystem, pi.versionName ?: "", ai.uid, iconBase64(pm, pi)))
         }
         return out
             .sortedWith(compareBy({ it.label.lowercase() }, { it.pkg }))
             .take(limit.coerceIn(1, 2000))
+    }
+
+    fun iconOf(pkg: String): String = try {
+        val pm = context.packageManager
+        val pi = if (Build.VERSION.SDK_INT >= 33) {
+            pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkg, 0)
+        }
+        iconBase64(pm, pi)
+    } catch (t: Throwable) {
+        ""
     }
 
     fun labelOf(pkg: String): String = try {
@@ -78,5 +123,9 @@ class AppRepository(private val context: Context) {
         true
     } catch (t: Throwable) {
         false
+    }
+
+    companion object {
+        private const val ICON_SIZE = 96
     }
 }
