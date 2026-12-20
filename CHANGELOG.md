@@ -2,6 +2,14 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.2] — 2026-12-21
+
+### Fixed
+
+- **Crash detection / fuse semantics**: `FridaSessionDetachReason` has no CRASHED value — `4` is `CONNECTION_TERMINATED`. `RuntimeManager` now treats `PROCESS_TERMINATED` with a non-empty crash summary as a crash (records crash for fuse + auto-relaunch), and reports reason `4` as `connection_terminated` instead of `process_crashed`. Added `DetachReasonTest`.
+- **Android 13+ notification permission**: `MainActivity` now requests `POST_NOTIFICATIONS` on first launch so the foreground-service notification is visible.
+- Bumped app/MCP version strings to `0.2.2` (`pubspec.yaml` 0.2.2+4).
+
 ## [0.2.1] — 2026-12-21
 
 ### Fixed
@@ -32,5 +40,6 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.2]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.2
 [0.2.1]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.1
 [0.2.0]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.0

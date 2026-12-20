@@ -146,7 +146,7 @@ class RuntimeManager(
             mapOf("pkg" to pkg, "pid" to session.pid, "reason" to reason, "reasonName" to reasonName, "crash" to crash),
         )
 
-        if (reason == REASON_PROCESS_CRASHED || reason == REASON_DEVICE_LOST) {
+        if (isCrashDetach(reason, crash)) {
             val st = fuse.recordCrash(pkg, now, crash)
             if (st.fused) {
                 rt.lastError = st.reason
@@ -161,9 +161,9 @@ class RuntimeManager(
             }
         }
         if (rt.sessions.isEmpty()) {
-            rt.lastError = when (reason) {
-                REASON_PROCESS_CRASHED -> "目标进程崩溃" + if (crash.isNotBlank()) "：$crash" else ""
-                REASON_PROCESS_TERMINATED -> "目标进程已退出"
+            rt.lastError = when {
+                isCrashDetach(reason, crash) -> "目标进程崩溃" + if (crash.isNotBlank()) "：$crash" else ""
+                reason == REASON_PROCESS_TERMINATED -> "目标进程已退出"
                 else -> reasonName
             }
         }
@@ -606,14 +606,21 @@ class RuntimeManager(
         const val REASON_APPLICATION_REQUESTED = 1
         const val REASON_PROCESS_REPLACED = 2
         const val REASON_PROCESS_TERMINATED = 3
-        const val REASON_PROCESS_CRASHED = 4
+        const val REASON_CONNECTION_TERMINATED = 4
         const val REASON_DEVICE_LOST = 5
+
+        /**
+         * FridaSessionDetachReason has no separate CRASHED value (4 is CONNECTION_TERMINATED):
+         * a crashed target is reported as PROCESS_TERMINATED with a non-empty crash summary.
+         */
+        fun isCrashDetach(reason: Int, crash: String): Boolean =
+            reason == REASON_PROCESS_TERMINATED && crash.isNotBlank()
 
         fun detachReasonName(reason: Int): String = when (reason) {
             REASON_APPLICATION_REQUESTED -> "application_requested"
             REASON_PROCESS_REPLACED -> "process_replaced"
             REASON_PROCESS_TERMINATED -> "process_terminated"
-            REASON_PROCESS_CRASHED -> "process_crashed"
+            REASON_CONNECTION_TERMINATED -> "connection_terminated"
             REASON_DEVICE_LOST -> "device_lost"
             else -> "unknown($reason)"
         }
