@@ -16,7 +16,7 @@ class SettingsDefaultsTest {
     fun defaultsKeepOptionalFeaturesOff() {
         val s = Settings()
         assertFalse(s.autostart)
-        assertFalse(s.autoAttach)
+        assertTrue(s.autoAttach)
         assertFalse(s.autoRelaunch)
         assertFalse(s.autoAttachSubprocess)
         assertFalse(s.mcpEnabled)
@@ -46,7 +46,7 @@ class SettingsDefaultsTest {
         val store = ConfigStore(dir)
         val migrated = store.loadSettings()
         assertFalse(migrated.autostart)
-        assertFalse(migrated.autoAttach)
+        assertTrue(migrated.autoAttach)
         assertFalse(migrated.mcpEnabled)
         assertFalse(migrated.recordStack)
         assertFalse(migrated.recordBase64)
@@ -58,6 +58,25 @@ class SettingsDefaultsTest {
         val again = store.loadSettings()
         assertTrue(again.autostart)
         assertTrue(again.mcpEnabled)
+        assertTrue(again.autoAttach)
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun migratesV2AutoAttachWithoutTouchingOtherChoices() {
+        val dir = Files.createTempDirectory("andhook-cfg-v2").toFile()
+        val v2 = JSONObject()
+            .put("defaultsRev", 2)
+            .put("autostart", true)
+            .put("autoAttach", false)
+            .put("mcpEnabled", true)
+            .put("mcpToken", "b".repeat(48))
+        File(dir, "settings.json").writeText(v2.toString())
+        val loaded = ConfigStore(dir).loadSettings()
+        assertTrue(loaded.autoAttach)
+        assertTrue(loaded.autostart)
+        assertTrue(loaded.mcpEnabled)
+        assertEquals(ConfigStore.DEFAULTS_REV, loaded.extra.optInt("defaultsRev"))
         dir.deleteRecursively()
     }
 }

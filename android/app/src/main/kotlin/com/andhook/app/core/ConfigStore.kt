@@ -15,7 +15,7 @@ import java.security.SecureRandom
 class ConfigStore(val root: File, private val random: SecureRandom = SecureRandom()) {
 
     companion object {
-        const val DEFAULTS_REV = 2
+        const val DEFAULTS_REV = 3
     }
 
     private val settingsFile = File(root, "settings.json")
@@ -35,7 +35,7 @@ class ConfigStore(val root: File, private val random: SecureRandom = SecureRando
         var s = parsed ?: Settings()
         var dirty = raw == null
         val rev = raw?.optInt("defaultsRev", 0) ?: 0
-        if (parsed != null && rev < DEFAULTS_REV) {
+        if (parsed != null && rev < 2) {
             // v0.2.4 and earlier auto-enabled boot start, auto-attach, MCP and record helpers.
             s = s.copy(
                 autostart = false,
@@ -45,6 +45,13 @@ class ConfigStore(val root: File, private val random: SecureRandom = SecureRando
                 recordBase64 = false,
                 recordHex = false,
             )
+            dirty = true
+        }
+        if (parsed != null && rev < 3) {
+            // v0.2.5 accidentally disabled auto-attach by default, so enabled apps never
+            // injected after a target restart. Auto-attach only acts on apps the user has
+            // explicitly enabled, so restore it for existing installs.
+            s = s.copy(autoAttach = true)
             dirty = true
         }
         if (s.extra.optInt("defaultsRev", 0) < DEFAULTS_REV) {
