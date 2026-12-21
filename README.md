@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.8** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.9** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -20,7 +20,7 @@ Version **v0.2.8** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP refe
 
 ## Feature map
 
-- **Home** — installed-app list with real app icons (search / only-configured / only-running), global enable switch, engine status card with **Root activation status** (su detection, authorization state, Magisk/KernelSU/APatch manager, one-tap re-check), add app by package name.
+- **Home** — installed-app list with real app icons (search / only-configured / only-running; enabled apps sorted to the top), global enable switch, engine status card with **Root activation status** (su detection, authorization state, Magisk/KernelSU/APatch manager, one-tap re-check), add app by package name.
 - **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / clear-fuse / auto-attach.
 - **Hook editor** — 12-field `HookConfig`, 11 hook modes, value syntax (`string/int/boolean/null/class(...)`), validation, save → auto generate JS.
 - **Script repository** — per-app scripts, built-in templates (empty / Java hook / native hook / SSL pinning), generated `__generated__.js` read-only view, hot reload, per-script enable.
@@ -93,7 +93,7 @@ Full transport, error codes, tool schemas and examples: [`docs/MCP.md`](docs/MCP
 ## Tests
 
 - **Kotlin** (`android/app/src/test`, 107 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export.
-- **Flutter** (`test`, 19 tests): model parsing, descriptor helpers, HomePage widget test with a fake bridge, shared event stream identity, status-triggered reload, LogsPage export action.
+- **Flutter** (`test`, 20 tests): model parsing, descriptor helpers, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action.
 
 ## License
 
