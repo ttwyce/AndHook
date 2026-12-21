@@ -45,7 +45,7 @@ class McpProtocolTest {
 
     private fun newTools(dir: File? = null): McpTools = McpTools(
         call = { m, a -> fakeCall(m, a) },
-        info = { mapOf("version" to "0.2.0", "toolCount" to 49, "tokenFingerprint" to "abcdef012345", "running" to true) },
+        info = { mapOf("version" to "0.2.0", "toolCount" to 53, "tokenFingerprint" to "abcdef012345", "running" to true) },
         exportDir = dir,
         clock = { 1700000000000L },
     )
@@ -75,16 +75,16 @@ class McpProtocolTest {
         assertEquals("2025-03-26", r2.getString("protocolVersion"))
     }
 
-    @Test fun toolsListHas49ToolsWithSchemas() {
+    @Test fun toolsListHas53ToolsWithSchemas() {
         val router = newRouter()
         val tools = rpc(router, "tools/list").getJSONObject("result").getJSONArray("tools")
-        assertEquals(49, tools.length())
+        assertEquals(53, tools.length())
         val names = (0 until tools.length()).map { tools.getJSONObject(it).getString("name") }.toSet()
         for (expected in listOf(
             "server_status", "server_start", "server_stop", "embedded_status", "embedded_start", "embedded_stop",
-            "device_info", "app_list", "app_get", "app_set_enabled", "app_set_auto_attach", "app_attach", "app_detach",
+            "device_info", "app_list", "app_get", "app_set_enabled", "app_set_auto_attach", "app_set_inject_timing", "app_attach", "app_detach",
             "app_relaunch", "app_clear_fuse", "app_pid", "script_list", "script_get", "script_import", "script_delete",
-            "script_set_enabled", "script_reload", "script_templates", "hook_list", "hook_get", "hook_add", "hook_update",
+            "script_set_enabled", "script_reload", "script_check", "script_test_run", "script_status", "script_templates", "hook_list", "hook_get", "hook_add", "hook_update",
             "hook_delete", "hook_toggle", "hook_export_js", "extension_get", "extension_patch", "extension_options",
             "record_list", "record_get", "record_stats", "record_set_state", "record_delete", "record_clear", "log_list",
             "net_capture_start", "net_capture_stop", "net_list", "net_body", "config_export", "config_import",

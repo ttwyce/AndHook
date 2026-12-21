@@ -31,6 +31,7 @@ object InjectNotifier {
             "spawn" -> "spawn"
             "watcher" -> "自动重挂"
             "manual" -> "手动注入"
+            "test" -> "试跑"
             else -> mode.ifBlank { "注入" }
         }
         return "$label · PID $pid · $scriptCount 个脚本 · $modeName"

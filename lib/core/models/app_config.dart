@@ -31,6 +31,8 @@ class AppConfig {
     this.createdAt = 0,
     this.updatedAt = 0,
     this.autoAttachSubprocess = false,
+    this.injectDelaySec = 0,
+    this.processFilter = '',
   });
 
   final String pkg;
@@ -43,6 +45,10 @@ class AppConfig {
   final List<ScriptRef> scripts;
   final int createdAt;
   final int updatedAt;
+  /// Seconds to wait after a new target process appears before auto-attach (0 = immediate).
+  final int injectDelaySec;
+  /// Comma-separated process name patterns (supports `*`); empty = default package matching.
+  final String processFilter;
 
   factory AppConfig.empty(String pkg, String appName) => AppConfig(
         pkg: pkg,
@@ -73,6 +79,10 @@ class AppConfig {
             .toList(),
         createdAt: json['createdAt'] is int ? json['createdAt'] as int : 0,
         updatedAt: json['updatedAt'] is int ? json['updatedAt'] as int : 0,
+        injectDelaySec: json['injectDelaySec'] is num
+            ? (json['injectDelaySec'] as num).toInt().clamp(0, 300)
+            : 0,
+        processFilter: json['processFilter'] is String ? json['processFilter'] as String : '',
       );
 
   Map<String, dynamic> toJson() => {
@@ -86,6 +96,8 @@ class AppConfig {
         'scripts': scripts.map((s) => s.toJson()).toList(),
         'createdAt': createdAt,
         'updatedAt': updatedAt,
+        'injectDelaySec': injectDelaySec,
+        'processFilter': processFilter,
       };
 
   AppConfig copyWith({
@@ -98,6 +110,8 @@ class AppConfig {
     List<ScriptRef>? scripts,
     int? createdAt,
     int? updatedAt,
+    int? injectDelaySec,
+    String? processFilter,
   }) =>
       AppConfig(
         pkg: pkg,
@@ -110,5 +124,7 @@ class AppConfig {
         scripts: scripts ?? this.scripts,
         createdAt: createdAt ?? this.createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
+        injectDelaySec: injectDelaySec ?? this.injectDelaySec,
+        processFilter: processFilter ?? this.processFilter,
       );
 }

@@ -82,26 +82,57 @@ String _timestampName() {
 }
 
 Future<String?> _askImportName(BuildContext context, String initial) async {
-  final ctrl = TextEditingController(text: initial);
-  final ok = await showDialog<bool>(
+  return showDialog<String>(
     context: context,
-    builder: (ctx) => AlertDialog(
+    builder: (ctx) => _ImportNameDialog(initial: initial),
+  );
+}
+
+class _ImportNameDialog extends StatefulWidget {
+  const _ImportNameDialog({required this.initial});
+  final String initial;
+
+  @override
+  State<_ImportNameDialog> createState() => _ImportNameDialogState();
+}
+
+class _ImportNameDialogState extends State<_ImportNameDialog> {
+  late final TextEditingController _ctrl = TextEditingController(text: widget.initial);
+  String? _error;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final name = _ctrl.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = '请输入文件名');
+      return;
+    }
+    Navigator.pop(context, name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
       title: const Text('脚本文件名'),
       content: TextField(
-        controller: ctrl,
+        controller: _ctrl,
         autofocus: true,
-        decoration: const InputDecoration(hintText: 'my_hook.js'),
+        onChanged: (_) {
+          if (_error != null) setState(() => _error = null);
+        },
+        decoration: InputDecoration(hintText: 'my_hook.js', errorText: _error),
       ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('导入')),
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(onPressed: _submit, child: const Text('导入')),
       ],
-    ),
-  );
-  final name = ctrl.text.trim();
-  ctrl.dispose();
-  if (ok != true || name.isEmpty) return null;
-  return name;
+    );
+  }
 }
 
 /// Bottom sheet offering "import from file" (Android document picker, multi-select)

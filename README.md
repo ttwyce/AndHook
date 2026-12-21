@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.14** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.15** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -15,15 +15,16 @@ Version **v0.2.14** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 | Frida script management | ❌ (export only) | ✅ multi-script repo, templates, file/clipboard import, hot reload, logs |
 | Injection source | LSPosed framework | external frida-server (default `127.0.0.1:8848`) / built-in frida-server (`27042`, needs root) |
 | Persistence | framework scope | ✅ per-app JSON config, auto-attach, fuse, boot autostart |
-| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **49 tools**, `http://127.0.0.1:18082/mcp` |
+| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **53 tools**, `http://127.0.0.1:18082/mcp` |
 | UI | Kotlin + Compose | **Flutter** (Riverpod + go_router) |
 
 ## Feature map
 
 - **Home** — installed-app list with real app icons (search / only-configured / only-running; enabled apps sorted to the top), global enable switch, engine status card with **Root activation status** (su detection, authorization state, Magisk/KernelSU/APatch manager, one-tap re-check), add app by package name.
-- **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / clear-fuse / auto-attach.
+- **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / clear-fuse / auto-attach; **注入时机** settings (auto-attach delay 0–300 s and optional process-name filter with `*` wildcard); per-script **运行状态** (运行中 / 未加载 / 加载失败 / 运行报错, PID, last error, log & record counters), one-tap **查看日志**, and log filtering by script + level (records also filterable by script).
 - **Hook editor** — 12-field `HookConfig`, 11 hook modes, value syntax (`string/int/boolean/null/class(...)`), validation, save → auto generate JS.
-- **Script repository** — per-app scripts, built-in templates (empty / Java hook / native hook / SSL pinning), generated `__generated__.js` read-only view, hot reload, per-script enable.
+- **Script repository** — per-app scripts, built-in templates (empty / Java hook / native hook / SSL pinning), file/clipboard import, generated `__generated__.js` read-only view, hot reload, per-script enable.
+- **Script editor checks** — **语法预检** (dependency-free JS scanner for unbalanced brackets / unterminated strings, templates, comments, regex with line & column; save warns on failure with override) and **一键试跑** (temporarily loads unsaved editor code into the live target, attaches first if needed, captures console/send/runtime errors for ~0.7 s and unloads without saving).
 - **Extension catalog** — metadata-driven switches (base64, messageDigest, hmac, cipher, recordToast/Dialog/Signature, guiseSign, filterClipboard, exitConfig, fileMonitor, detectVpn, blockAdb) compiled into the generated JS.
 - **Records** — SQLite ring buffer (per-package cap + global cap), filters (type / keyword / package / marked), cursor paging, detail sheet, JSON/JSONL export, clear.
 - **DEX browser & Smali** — pure-Kotlin `classes*.dex` parser (classes / methods / fields, paging), smali text parser, one-tap "create hook" from a class/method.
@@ -48,7 +49,7 @@ Version **v0.2.14** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 │  ├─ ScriptManager ── scripts/<pkg>/*.js, templates, prelude       │
 │  ├─ HookSource ── JsGenerator + ExtensionJs + NetCaptureJs        │
 │  ├─ RecordSink ── records/andhook.db (SQLite) + logs              │
-│  └─ McpServer ── McpRouter → McpTools (49 tools), Bearer, 127.0.0.1│
+│  └─ McpServer ── McpRouter → McpTools (53 tools), Bearer, 127.0.0.1│
 │ FridaEngine → FridaNative (JNI) → libfrida-core.a (static, arm64) │
 └───────────────────────────────────────────────────────────────────┘
 ```
@@ -92,8 +93,8 @@ Full transport, error codes, tool schemas and examples: [`docs/MCP.md`](docs/MCP
 
 ## Tests
 
-- **Kotlin** (`android/app/src/test`, 110 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export / UID+label process matching for renamed app processes.
-- **Flutter** (`test`, 20 tests): model parsing, descriptor helpers, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action.
+- **Kotlin** (`android/app/src/test`, 132 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / JS syntax pre-check / injection delay & process-name filter matching / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export / UID+label process matching for renamed app processes.
+- **Flutter** (`test`, 26 tests): model parsing, descriptor helpers, script import helpers, editor pre-check/test-run & app-detail status/log-filter/timing widgets, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action.
 
 ## License
 

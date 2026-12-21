@@ -21,9 +21,12 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
   bool _enabled = true;
   bool _loading = false;
   bool _saving = false;
+  bool _checking = false;
+  bool _testing = false;
   bool _dirty = false;
   bool _generated = false;
   String _originalName = '';
+  Map<String, dynamic> _runtime = {};
 
   bool get _isEdit => _originalName.isNotEmpty;
 
@@ -31,7 +34,7 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
   void initState() {
     super.initState();
     _code.addListener(() {
-      if (!_dirty) setState(() => _dirty = true);
+      if (mounted) setState(() => _dirty = true);
     });
     if (widget.name != null && widget.name!.isNotEmpty) {
       _originalName = widget.name!;
@@ -49,6 +52,7 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
         _code.text = '${r['code'] ?? ''}';
         _enabled = r['enabled'] != false;
         _generated = r['generated'] == true;
+        _runtime = r['runtime'] is Map ? Map<String, dynamic>.from(r['runtime'] as Map) : Map<String, dynamic>.from(r);
         _loading = false;
         _dirty = false;
       });
@@ -56,6 +60,16 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
       if (!mounted) return;
       setState(() => _loading = false);
       showSnack(context, '$e');
+    }
+  }
+
+  Future<void> _refreshStatus() async {
+    try {
+      final r = asMap(await ref.read(bridgeProvider).invoke('scriptStatus', {'pkg': widget.pkg, 'name': _originalName}));
+      if (!mounted) return;
+      setState(() => _runtime = Map<String, dynamic>.from(asMap(r['status'])));
+    } catch (e) {
+      if (mounted) showSnack(context, '$e');
     }
   }
 
@@ -102,6 +116,146 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
     }
   }
 
+  String _syntaxErrorText(Map<String, dynamic> r) {
+    final line = r['line'] is num ? (r['line'] as num).toInt() : 0;
+    final col = r['column'] is num ? (r['column'] as num).toInt() : 0;
+    final err = '${r['error'] ?? '未知错误'}';
+    return line > 0 ? '第 $line 行，第 $col 列\n$err' : err;
+  }
+
+  Future<Map<String, dynamic>> _runCheck() async {
+    return asMap(await ref.read(bridgeProvider).invoke('scriptCheck', {'code': _code.text}));
+  }
+
+  Future<void> _precheck() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    Map<String, dynamic>? r;
+    try {
+      r = await _runCheck();
+    } catch (e) {
+      if (mounted) showSnack(context, '预检失败：$e');
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+    if (r == null || !mounted) return;
+    if (r['ok'] == true) {
+      showSnack(context, '语法预检通过');
+    } else {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: Icon(Icons.error_outline, color: Theme.of(ctx).colorScheme.error),
+          title: const Text('语法预检未通过'),
+          content: Text(_syntaxErrorText(r!), style: const TextStyle(fontFamily: 'monospace', fontSize: 13)),
+          actions: [
+            FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了')),
+          ],
+        ),
+      );
+    }
+  }
+
+  Future<void> _testRun() async {
+    if (_testing) return;
+    setState(() => _testing = true);
+    Map<String, dynamic>? r;
+    try {
+      r = asMap(await ref.read(bridgeProvider).invoke('scriptTestRun', {
+        'pkg': widget.pkg,
+        'name': _name.text.trim(),
+        'code': _code.text,
+      }));
+    } catch (e) {
+      if (mounted) showSnack(context, '试跑失败：$e');
+    } finally {
+      if (mounted) setState(() => _testing = false);
+    }
+    if (r == null || !mounted) return;
+    await _showTestResult(r);
+  }
+
+  Future<void> _showTestResult(Map<String, dynamic> r) async {
+    final ok = r['ok'] == true;
+    final stage = '${r['stage'] ?? ''}';
+    final error = '${r['error'] ?? ''}';
+    final hint = '${r['hint'] ?? ''}';
+    final warning = '${r['warning'] ?? ''}';
+    final pids = (r['loadedPids'] as List? ?? const []).map((e) => '$e').where((e) => e.isNotEmpty).join(', ');
+    final logs = asMapList(r['logs']);
+    final errs = asMapList(r['errors']);
+    final title = ok
+        ? '试跑成功'
+        : stage == 'syntax'
+            ? '语法预检未通过'
+            : stage == 'attach'
+                ? '无法注入目标应用'
+                : stage == 'load'
+                    ? '脚本加载失败'
+                    : '试跑失败';
+    final lines = <String>[];
+    if (error.isNotEmpty) lines.add('错误：$error');
+    if (hint.isNotEmpty) lines.add('提示：$hint');
+    if (warning.isNotEmpty) lines.add('部分会话加载失败：$warning');
+    for (final e in errs) {
+      final msg = '${e['message'] ?? ''}';
+      final stack = '${e['stack'] ?? ''}';
+      if (msg.isNotEmpty && msg != error) lines.add('异常：$msg');
+      if (stack.isNotEmpty) lines.add(stack.split('\n').take(4).join('\n'));
+    }
+    final logText = logs
+        .map((l) => '[${l['level'] ?? 'info'}] ${l['message'] ?? ''}')
+        .join('\n');
+    final scheme = Theme.of(context).colorScheme;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: Icon(ok ? Icons.check_circle : Icons.error_outline, color: ok ? Colors.green : scheme.error),
+        title: Text(title),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (pids.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text('已加载到目标会话 PID：$pids', style: const TextStyle(fontSize: 12)),
+                  ),
+                if (lines.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: scheme.errorContainer.withValues(alpha: 0.5),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: SelectableText(
+                      lines.join('\n'),
+                      style: TextStyle(fontSize: 12, color: scheme.onErrorContainer),
+                    ),
+                  ),
+                if (logText.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text('捕获输出（${logs.length} 条）',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: scheme.primary)),
+                  const SizedBox(height: 4),
+                  MonoBlock(logText, maxHeight: 260),
+                ],
+                if (ok && logText.isEmpty && lines.isEmpty)
+                  const Text('脚本已成功加载，观察窗口内没有输出。', style: TextStyle(fontSize: 12)),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+        ],
+      ),
+    );
+  }
+
   Future<void> _save() async {
     var name = _name.text.trim();
     if (name.isEmpty) {
@@ -119,6 +273,16 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
     }
     setState(() => _saving = true);
     try {
+      final check = await _runCheck();
+      if (check['ok'] != true) {
+        if (!mounted) return;
+        final proceed = await confirmDialog(
+          context,
+          '语法预检未通过',
+          message: '${_syntaxErrorText(check)}\n\n仍要保存并热重载吗？',
+        );
+        if (!proceed || !mounted) return;
+      }
       await ref.read(bridgeProvider).invoke('scriptImport', {
         'pkg': widget.pkg,
         'name': name,
@@ -148,6 +312,81 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
     } catch (e) {
       if (mounted) showSnack(context, '$e');
     }
+  }
+
+  Widget _statusCard(ColorScheme scheme) {
+    if (!_isEdit) return const SizedBox.shrink();
+    final st = '${_runtime['status'] ?? 'idle'}';
+    final pids = (_runtime['loadedPids'] as List? ?? const []).map((e) => '$e').join(', ');
+    final lastError = '${_runtime['lastError'] ?? ''}';
+    final lastLog = '${_runtime['lastLogMessage'] ?? ''}';
+    final logCount = _runtime['logCount'] is num ? (_runtime['logCount'] as num).toInt() : 0;
+    final recordCount = _runtime['recordCount'] is num ? (_runtime['recordCount'] as num).toInt() : 0;
+    String label;
+    Color color;
+    IconData icon;
+    if (!_enabled) {
+      label = '已停用';
+      color = scheme.outline;
+      icon = Icons.pause_circle_outline;
+    } else if (st == 'loaded') {
+      label = '运行中';
+      color = Colors.green;
+      icon = Icons.check_circle;
+    } else if (st == 'error') {
+      label = '运行报错';
+      color = Colors.red;
+      icon = Icons.error;
+    } else if (st == 'failed') {
+      label = '加载失败';
+      color = Colors.red;
+      icon = Icons.error_outline;
+    } else {
+      label = '等待注入 / 未加载';
+      color = scheme.outline;
+      icon = Icons.hourglass_empty;
+    }
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: SectionCard(
+        padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(icon, size: 20, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Pill(label: label, color: color),
+                if (pids.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  Flexible(child: Text('PID $pids', overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11))),
+                ],
+                const Spacer(),
+                Text('日志 $logCount · 记录 $recordCount', style: TextStyle(fontSize: 11, color: scheme.outline)),
+              ]),
+              if (lastError.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: Text('最近错误：$lastError',
+                      maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: scheme.error)),
+                )
+              else if (lastLog.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: Text('最近日志：$lastLog',
+                      maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: scheme.outline)),
+                ),
+            ]),
+          ),
+          IconButton(
+            tooltip: '刷新运行状态',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.refresh, size: 18),
+            onPressed: _refreshStatus,
+          ),
+        ]),
+      ),
+    );
   }
 
   @override
@@ -210,6 +449,30 @@ class _ScriptEditPageState extends ConsumerState<ScriptEditPage> {
                         onPressed: _pickTemplate,
                       ),
                     ]),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          OutlinedButton.icon(
+                            icon: _checking
+                                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                                : const Icon(Icons.fact_check_outlined, size: 18),
+                            label: const Text('语法预检'),
+                            onPressed: _checking || _saving ? null : _precheck,
+                          ),
+                          FilledButton.tonalIcon(
+                            icon: _testing
+                                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                                : const Icon(Icons.play_arrow_rounded, size: 20),
+                            label: Text(_testing ? '试跑中…' : '一键试跑'),
+                            onPressed: _testing || _saving ? null : _testRun,
+                          ),
+                        ],
+                      ),
+                    ),
+                    _statusCard(scheme),
                     if (_generated)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 6),

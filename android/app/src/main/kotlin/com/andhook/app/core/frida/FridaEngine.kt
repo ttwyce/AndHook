@@ -115,10 +115,15 @@ class FridaEngine(private val logger: (String) -> Unit = {}) {
 
     // ---- Scripts ----------------------------------------------------------
 
-    /** Creates a QJS script on [sessionId] and loads it; on failure the script is destroyed. */
-    fun loadScript(sessionId: Long, source: String, name: String): Long {
+    /**
+     * Creates a QJS script on [sessionId] and loads it; on failure the script is destroyed.
+     * [onCreated] runs after the native script exists but before it executes, so callers
+     * that need to intercept early messages (test-run capture) can register the id first.
+     */
+    fun loadScript(sessionId: Long, source: String, name: String, onCreated: (Long) -> Unit = {}): Long {
         val scriptId = FridaNative.createScript(sessionId, source, name)
         try {
+            onCreated(scriptId)
             FridaNative.loadScript(scriptId)
         } catch (t: Throwable) {
             FridaNative.destroyScript(scriptId)

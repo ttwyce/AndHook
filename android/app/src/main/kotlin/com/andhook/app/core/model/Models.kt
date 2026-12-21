@@ -181,6 +181,30 @@ data class Settings(
     }
 }
 
+/** Normalization/validation rules for per-app injection timing (shared by UI, watcher and MCP). */
+object InjectTimingRules {
+    const val MAX_DELAY_SEC = 300
+    const val MAX_FILTER_LEN = 200
+
+    fun normalizeDelay(sec: Int): Int = sec.coerceIn(0, MAX_DELAY_SEC)
+
+    /**
+     * Comma/newline separated process names; supports `*` wildcards. Empty means the
+     * default package+subprocess matching. Deduplicates and bounds the stored value.
+     */
+    fun normalizeFilter(raw: String): String {
+        val parts = raw.split(Regex("[,\n]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { it.take(96) }
+            .distinct()
+        return parts.joinToString(",").take(MAX_FILTER_LEN).trim(',')
+    }
+
+    fun filterTokens(filter: String): List<String> =
+        normalizeFilter(filter).split(',').map { it.trim() }.filter { it.isNotEmpty() }
+}
+
 /** Per-app configuration stored at `config/apps/<pkg>.json`. */
 data class AppConfig(
     var pkg: String,
@@ -192,6 +216,10 @@ data class AppConfig(
     var extensions: JSONObject = JSONObject(),
     var createdAt: Long = 0L,
     var updatedAt: Long = 0L,
+    /** Delay (seconds) between detecting a new target process and auto-attaching; 0 = immediate. */
+    var injectDelaySec: Int = 0,
+    /** Comma-separated process names (globs with `*` allowed); empty = default package matching. */
+    var processFilter: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("pkg", pkg)
@@ -204,6 +232,8 @@ data class AppConfig(
         put("scripts", JSONArray())
         put("createdAt", createdAt)
         put("updatedAt", updatedAt)
+        put("injectDelaySec", injectDelaySec)
+        put("processFilter", processFilter)
     }
 
     companion object {
@@ -223,6 +253,8 @@ data class AppConfig(
                 extensions = o.obj("extensions") ?: JSONObject(),
                 createdAt = o.long("createdAt", 0L),
                 updatedAt = o.long("updatedAt", 0L),
+                injectDelaySec = InjectTimingRules.normalizeDelay(o.int("injectDelaySec", 0)),
+                processFilter = InjectTimingRules.normalizeFilter(o.str("processFilter")),
             )
         }
     }

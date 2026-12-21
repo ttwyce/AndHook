@@ -152,6 +152,27 @@ void main() {
       expect(again.hooks.single.id, 'x');
       expect(again.extensions.raw['all'], isFalse);
       expect(again.autoAttach, isFalse);
+      expect(again.injectDelaySec, 0);
+      expect(again.processFilter, '');
+    });
+
+    test('inject timing fields round-trip and clamp delay', () {
+      final a = AppConfig.fromJson({
+        'pkg': 'com.demo',
+        'injectDelaySec': 999,
+        'processFilter': 'com.demo:push,com.demo:*',
+      });
+      expect(a.injectDelaySec, 300);
+      expect(a.processFilter, 'com.demo:push,com.demo:*');
+      final json = a.toJson();
+      expect(json['injectDelaySec'], 300);
+      expect(json['processFilter'], 'com.demo:push,com.demo:*');
+      final b = a.copyWith(injectDelaySec: 5, processFilter: '抖音');
+      expect(b.injectDelaySec, 5);
+      expect(b.processFilter, '抖音');
+      expect(a.injectDelaySec, 300);
+      final negative = AppConfig.fromJson({'pkg': 'p', 'injectDelaySec': -3});
+      expect(negative.injectDelaySec, 0);
     });
   });
 
@@ -173,6 +194,23 @@ void main() {
         'updatedAt': 5, 'loaded': true, 'lastError': ''});
       expect(s.name, 'a.js');
       expect(s.loaded, isTrue);
+      expect(s.status, 'loaded');
+      expect(s.loadedPids, isEmpty);
+      expect(s.logCount, 0);
+      expect(s.hasError, isFalse);
+      final s2 = Script.fromJson({
+        'name': 'b.js', 'enabled': true, 'loaded': false, 'status': 'failed',
+        'lastError': 'SyntaxError: unexpected token', 'lastErrorAt': 1234,
+        'loadedPids': [101, 102], 'logCount': 7, 'recordCount': 2,
+        'lastLogLevel': 'info', 'lastLogMessage': 'ready', 'lastLogAt': 99,
+      });
+      expect(s2.hasError, isTrue);
+      expect(s2.status, 'failed');
+      expect(s2.loadedPids, [101, 102]);
+      expect(s2.logCount, 7);
+      expect(s2.recordCount, 2);
+      expect(s2.lastErrorAt, 1234);
+      expect(s2.lastLogMessage, 'ready');
       final st = EngineStatus.fromJson({
         'injectMode': 'external',
         'root': {'active': true, 'suPresent': true, 'manager': 'Magisk', 'reason': '已获得 root 授权', 'checkedAt': 123},

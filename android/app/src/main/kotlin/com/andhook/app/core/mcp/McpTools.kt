@@ -10,7 +10,7 @@ import java.io.File
 class ToolException(val code: String, message: String, val hint: String = "") : RuntimeException(message)
 
 /**
- * MCP tool registry (DESIGN §5.3, ~49 tools over 9 domains). Every handler translates
+ * MCP tool registry (DESIGN §5.3, ~53 tools over 9 domains). Every handler translates
  * MCP snake_case arguments into a HookFacade method call so UI and MCP share one code path.
  *
  * @param call invokes a HookFacade method (serial executor inside the facade)
@@ -118,6 +118,16 @@ class McpTools(
         add(Tool("app_set_auto_attach", "自动重挂开关", "目标进程启动/重启时是否自动 attach", schema(required = listOf("pkg", "enabled"), props = {
             put("pkg", str("应用包名")); put("enabled", bool("是否自动重挂"))
         })) { a -> call("appSetAutoAttach", JSONObject().put("pkg", a.optString("pkg")).put("autoAttach", a.optBoolean("enabled"))) })
+        add(Tool("app_set_inject_timing", "注入时机设置", "设置自动重挂的延迟注入秒数与仅匹配的进程名（逗号分隔，支持 * 通配；留空恢复默认匹配）", schema(required = listOf("pkg"), props = {
+            put("pkg", str("应用包名"))
+            put("delaySec", integer("检测到新进程后延迟多少秒自动注入（0=立即，最大 300；仅影响自动重挂）", 0, 300))
+            put("processFilter", str("仅注入匹配的进程名，多个用逗号分隔，支持 * 通配，例如 com.foo:push,com.foo:*；留空=默认主进程/子进程匹配"))
+        })) { a ->
+            val args = JSONObject().put("pkg", a.optString("pkg"))
+            if (a.has("delaySec")) args.put("delaySec", a.optInt("delaySec"))
+            if (a.has("processFilter")) args.put("processFilter", a.optString("processFilter"))
+            call("appSetInjectTiming", args)
+        })
         add(Tool("app_attach", "立即注入", "立即 attach 到目标应用进程", schema(required = listOf("pkg"), props = {
             put("pkg", str("应用包名"))
         })) { a -> call("appAttach", JSONObject().put("pkg", a.optString("pkg"))) })
@@ -165,6 +175,25 @@ class McpTools(
             val args = JSONObject().put("pkg", a.optString("pkg"))
             if (a.has("name")) args.put("name", a.optString("name"))
             call("scriptReload", args)
+        })
+        add(Tool("script_check", "脚本语法预检", "静态检查 Frida JS 的括号匹配、字符串/模板/注释/正则闭合与错误位置", schema(required = listOf("code"), props = {
+            put("code", str("Frida JS 源码"))
+        })) { a -> call("scriptCheck", JSONObject().put("code", a.optString("code"))) })
+        add(Tool("script_test_run", "一键试跑脚本", "在运行中的目标上临时加载当前代码（不保存），捕获 console/send/错误后自动卸载；未注入时会先尝试注入", schema(required = listOf("pkg", "code"), props = {
+            put("pkg", str("应用包名")); put("code", str("Frida JS 源码")); put("name", str("显示用脚本名（可选）"))
+            put("holdMs", integer("加载后捕获输出的毫秒数（默认 700，最大 3000）", 100, 3000))
+        })) { a ->
+            val args = JSONObject().put("pkg", a.optString("pkg")).put("code", a.optString("code"))
+            if (a.has("name")) args.put("name", a.optString("name"))
+            if (a.has("holdMs")) args.put("holdMs", a.optLong("holdMs"))
+            call("scriptTestRun", args)
+        })
+        add(Tool("script_status", "脚本运行状态", "查询某应用全部或单个脚本的运行状态、加载 PID、最近错误与日志/记录计数", schema(required = listOf("pkg"), props = {
+            put("pkg", str("应用包名")); put("name", str("脚本名（省略则返回全部脚本状态）"))
+        })) { a ->
+            val args = JSONObject().put("pkg", a.optString("pkg"))
+            if (a.has("name")) args.put("name", a.optString("name"))
+            call("scriptStatus", args)
         })
         add(Tool("script_templates", "脚本模板", "内置模板（空脚本 / Java Hook / Native Hook / SSL Pinning）", schema()) {
             call("scriptTemplates", JSONObject())

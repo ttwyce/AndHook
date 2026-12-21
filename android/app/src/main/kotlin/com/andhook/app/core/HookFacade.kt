@@ -8,6 +8,7 @@ import com.andhook.app.core.frida.AppRepository
 import com.andhook.app.core.frida.FridaEngine
 import com.andhook.app.core.frida.FridaCompat
 import com.andhook.app.core.frida.FusePolicy
+import com.andhook.app.core.frida.JsSyntaxCheck
 import com.andhook.app.core.frida.RootCommands
 import com.andhook.app.core.frida.ProcessMatch
 import com.andhook.app.core.frida.RuntimeManager
@@ -258,8 +259,12 @@ class HookFacade(private val context: Context) {
                 applySettings(JSONObject().put("autoAttach", true))
             }
             val result = runtime.setAppEnabled(pkg, enabled, appRepo.labelOf(pkg))
-            if (enabled && serverManager.serverInfo.connected) {
+            val delaySec = configStore.getAppConfig(pkg)?.injectDelaySec ?: 0
+            if (enabled && delaySec == 0 && serverManager.serverInfo.connected) {
                 runCatching { runtime.attach(pkg, "enabled") }
+            } else if (enabled && delaySec > 0) {
+                engineLog.info("app $pkg enabled; attach will wait ${delaySec}s (inject timing)")
+                watcher.requestDelayedAttach(pkg, delaySec)
             }
             emitStatus()
             result
@@ -268,6 +273,27 @@ class HookFacade(private val context: Context) {
             a.str("pkg"), a.bool("autoAttach", true),
             if (a.has("autoAttachSubprocess")) a.bool("autoAttachSubprocess") else null,
         )
+        "appSetInjectTiming" -> {
+            val pkg = a.str("pkg")
+            val current = configStore.getAppConfig(pkg)
+            val delay = when {
+                a.has("injectDelaySec") -> a.int("injectDelaySec", 0)
+                a.has("delaySec") -> a.int("delaySec", 0)
+                else -> current?.injectDelaySec ?: 0
+            }
+            val filter = if (a.has("processFilter")) a.str("processFilter") else current?.processFilter.orEmpty()
+            val res = runtime.setAppInjectTiming(pkg, delay, filter)
+            watcher.cancelDelayedAttach(pkg)
+            val cfg = configStore.getAppConfig(pkg)
+            if (cfg?.enabled == true && cfg.autoAttach == false) {
+                if (cfg.injectDelaySec == 0 && serverManager.serverInfo.connected) {
+                    runCatching { runtime.attach(pkg, "enabled") }
+                } else if (cfg.injectDelaySec > 0) {
+                    watcher.requestDelayedAttach(pkg, cfg.injectDelaySec)
+                }
+            }
+            res
+        }
         "appAttach", "attach" -> runtime.attach(a.str("pkg"), "manual")
         "appDetach", "detach" -> runtime.detach(a.str("pkg"), "manual")
         "appRelaunch", "relaunch" -> runtime.relaunch(a.str("pkg"))
@@ -298,6 +324,18 @@ class HookFacade(private val context: Context) {
         "setScriptEnabled", "scriptEnable" -> setScriptEnabled(a.str("pkg"), a.str("name"), a.bool("enabled", true))
         "renameScript", "scriptRename" -> renameScript(a.str("pkg"), a.str("oldName"), a.str("newName", a.str("name")))
         "scriptReload" -> runtime.reloadScripts(a.str("pkg"), a.str("name").takeIf { it.isNotBlank() }?.let { listOf(it) })
+        "scriptCheck" -> scriptCheck(a.str("code"))
+        "scriptTestRun" -> scriptTestRun(a)
+        "scriptStatus" -> {
+            val pkg = a.str("pkg")
+            if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+            val name = a.str("name")
+            if (name.isNotBlank()) {
+                mapOf("pkg" to pkg, "name" to name, "status" to runtime.scriptStatus(pkg, name))
+            } else {
+                mapOf("pkg" to pkg, "statuses" to runtime.scriptStatuses(pkg))
+            }
+        }
         "scriptTemplates" -> mapOf("templates" to ScriptTemplates.ALL.map { it.toMap() })
         "scriptLogs" -> mapOf("items" to recordSink.queryLogs(
             pkg = a.str("pkg").takeIf { it.isNotBlank() },
@@ -462,6 +500,8 @@ class HookFacade(private val context: Context) {
                     "configured" to (cfg != null),
                     "autoAttach" to (cfg?.autoAttach ?: true),
                     "autoAttachSubprocess" to (cfg?.autoAttachSubprocess ?: false),
+                    "injectDelaySec" to (cfg?.injectDelaySec ?: 0),
+                    "processFilter" to (cfg?.processFilter ?: ""),
                     "injected" to rt["injected"],
                     "pid" to rt["pid"],
                     "scriptCount" to rt["scriptCount"],
@@ -488,6 +528,8 @@ class HookFacade(private val context: Context) {
                     "configured" to true,
                     "autoAttach" to cfg.autoAttach,
                     "autoAttachSubprocess" to cfg.autoAttachSubprocess,
+                    "injectDelaySec" to cfg.injectDelaySec,
+                    "processFilter" to cfg.processFilter,
                     "injected" to rt["injected"],
                     "pid" to rt["pid"],
                     "scriptCount" to rt["scriptCount"],
@@ -673,34 +715,50 @@ class HookFacade(private val context: Context) {
 
     // ---- script helpers -------------------------------------------------------
 
+    private fun scriptStatusFields(st: Map<String, Any?>): Map<String, Any?> = mapOf(
+        "status" to (st["status"] ?: "idle"),
+        "loadedPids" to (st["loadedPids"] ?: emptyList<Int>()),
+        "lastError" to (st["lastError"] ?: ""),
+        "lastErrorAt" to (st["lastErrorAt"] ?: 0L),
+        "lastLoadedAt" to (st["lastLoadedAt"] ?: 0L),
+        "lastUnloadedAt" to (st["lastUnloadedAt"] ?: 0L),
+        "lastLogAt" to (st["lastLogAt"] ?: 0L),
+        "lastLogLevel" to (st["lastLogLevel"] ?: ""),
+        "lastLogMessage" to (st["lastLogMessage"] ?: ""),
+        "logCount" to (st["logCount"] ?: 0),
+        "recordCount" to (st["recordCount"] ?: 0),
+        "lastRecordAt" to (st["lastRecordAt"] ?: 0L),
+    )
+
     private fun scriptMaps(pkg: String): List<Map<String, Any?>> {
         if (!ScriptNames.validPkg(pkg)) return emptyList()
         val loaded = runtime.loadedScriptNames(pkg)
+        val statuses = runtime.scriptStatuses(pkg)
         val out = ArrayList<Map<String, Any?>>()
         val cfg = configStore.getAppConfig(pkg)
         val gen = if (cfg != null) runCatching { generatedSource(cfg) }.getOrDefault("") else ""
         if (gen.isNotBlank()) {
+            val fields = scriptStatusFields(statuses[ScriptNames.GENERATED] ?: emptyMap())
             out.add(
-                mapOf(
+                fields + mapOf(
                     "name" to ScriptNames.GENERATED,
                     "enabled" to true,
                     "size" to gen.length,
                     "updatedAt" to (cfg?.updatedAt ?: 0L),
                     "loaded" to (ScriptNames.GENERATED in loaded),
-                    "lastError" to "",
                     "generated" to true,
                 )
             )
         }
         for (s in scriptManager.list(pkg)) {
+            val fields = scriptStatusFields(statuses[s.name] ?: emptyMap())
             out.add(
-                mapOf(
+                fields + mapOf(
                     "name" to s.name,
                     "enabled" to s.enabled,
                     "size" to s.size,
                     "updatedAt" to s.updatedAt,
                     "loaded" to (s.name in loaded),
-                    "lastError" to "",
                     "generated" to false,
                 )
             )
@@ -709,20 +767,45 @@ class HookFacade(private val context: Context) {
     }
 
     private fun scriptGet(pkg: String, name: String): Map<String, Any?> {
+        val status = runtime.scriptStatus(pkg, name)
+        val fields = scriptStatusFields(status)
         if (name == ScriptNames.GENERATED) {
             val cfg = configStore.getAppConfig(pkg) ?: throw CoreException("APP_NOT_CONFIGURED", "no app config for $pkg")
             val gen = generatedSource(cfg)
-            return mapOf(
+            return fields + mapOf(
                 "name" to name, "code" to gen, "enabled" to true, "generated" to true,
                 "loaded" to (name in runtime.loadedScriptNames(pkg)),
+                "runtime" to status,
             )
         }
         val code = scriptManager.read(pkg, name) ?: throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
         val enabled = scriptManager.list(pkg).firstOrNull { it.name == name }?.enabled ?: false
-        return mapOf(
+        return fields + mapOf(
             "name" to name, "code" to code, "enabled" to enabled, "generated" to false,
             "loaded" to (name in runtime.loadedScriptNames(pkg)),
+            "runtime" to status,
         )
+    }
+
+    private fun scriptCheck(code: String): Map<String, Any?> {
+        val r = JsSyntaxCheck.check(code)
+        return mapOf(
+            "ok" to r.ok, "error" to r.error, "line" to r.line, "column" to r.column,
+        )
+    }
+
+    private fun scriptTestRun(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg")
+        if (!ScriptNames.validPkg(pkg)) {
+            return mapOf("ok" to false, "stage" to "invalid", "error" to "invalid package name: $pkg")
+        }
+        return try {
+            runtime.testRunScript(pkg, a.str("name"), a.str("code"), a.long("holdMs", 700L))
+        } catch (e: CoreException) {
+            mapOf("ok" to false, "stage" to "error", "error" to (e.message ?: "试跑失败"), "hint" to e.hint)
+        } catch (t: Throwable) {
+            mapOf("ok" to false, "stage" to "error", "error" to (t.message ?: "试跑失败"))
+        }
     }
 
     private fun saveScript(pkg: String, rawName: String, code: String, enabled: Boolean?): Map<String, Any?> {
@@ -735,13 +818,14 @@ class HookFacade(private val context: Context) {
                 configStore.saveAppConfig((cfg ?: AppConfig(pkg = pkg)).copy(appName = label))
             }
         }
+        val status = runtime.scriptStatus(pkg, saved.name)
         return mapOf(
             "ok" to true,
-            "script" to mapOf(
+            "script" to (scriptStatusFields(status) + mapOf(
                 "name" to saved.name, "enabled" to saved.enabled, "size" to saved.size,
                 "updatedAt" to saved.updatedAt, "generated" to false,
                 "loaded" to (saved.name in runtime.loadedScriptNames(pkg)),
-            ),
+            )),
             "reload" to reload,
         )
     }
@@ -763,6 +847,7 @@ class HookFacade(private val context: Context) {
         val removed = scriptManager.delete(pkg, name)
         if (!removed) throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
         runtime.unloadScriptFromSessions(pkg, name)
+        runtime.forgetScriptStatus(pkg, name)
         return mapOf("ok" to true, "name" to name)
     }
 
@@ -775,7 +860,10 @@ class HookFacade(private val context: Context) {
             runtime.unloadScriptFromSessions(pkg, name)
             mapOf("ok" to true, "pkg" to pkg, "attached" to (runtime.getRuntime(pkg)?.injected == true))
         }
-        return mapOf("ok" to true, "name" to name, "enabled" to enabled, "reload" to reload)
+        return mapOf(
+            "ok" to true, "name" to name, "enabled" to enabled, "reload" to reload,
+            "status" to runtime.scriptStatus(pkg, name),
+        )
     }
 
     private fun renameScript(pkg: String, oldName: String, newName: String): Map<String, Any?> {
@@ -784,6 +872,7 @@ class HookFacade(private val context: Context) {
         }
         val renamed = scriptManager.rename(pkg, oldName, newName)
         runtime.unloadScriptFromSessions(pkg, oldName)
+        runtime.forgetScriptStatus(pkg, oldName)
         val reload = runtime.reloadScripts(pkg, listOf(renamed.name))
         return mapOf("ok" to true, "script" to mapOf("name" to renamed.name, "enabled" to renamed.enabled), "reload" to reload)
     }

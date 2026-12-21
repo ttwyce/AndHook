@@ -9,10 +9,12 @@ import com.andhook.app.core.EventBus
 import com.andhook.app.core.RecordSink
 import com.andhook.app.core.ScriptLog
 import com.andhook.app.core.model.AppConfig
+import com.andhook.app.core.model.InjectTimingRules
 import com.andhook.app.core.model.Record
 import com.andhook.app.core.model.Settings
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Owns the injection lifecycle per package (DESIGN §3.6, §6.2–§6.6):
@@ -68,9 +70,62 @@ class RuntimeManager(
 
     class Backoff(var failures: Int = 0, var nextAttemptAt: Long = 0L)
 
+    /** Per-script runtime state exposed to the UI (status pill, last error, log/record counters). */
+    class ScriptStatusState {
+        val loadedPids = LinkedHashSet<Int>()
+        var lastLoadedAt: Long = 0L
+        var lastUnloadedAt: Long = 0L
+        var lastError: String = ""
+        var lastErrorAt: Long = 0L
+        var lastLogAt: Long = 0L
+        var lastLogLevel: String = ""
+        var lastLogMessage: String = ""
+        var logCount: Int = 0
+        var recordCount: Int = 0
+        var lastRecordAt: Long = 0L
+
+        fun snapshot(): Map<String, Any?> {
+            val pids = loadedPids.toList()
+            val status = when {
+                pids.isNotEmpty() && lastError.isBlank() -> "loaded"
+                pids.isNotEmpty() -> "error"
+                lastError.isNotBlank() -> "failed"
+                else -> "idle"
+            }
+            return mapOf(
+                "status" to status,
+                "loaded" to pids.isNotEmpty(),
+                "loadedPids" to pids,
+                "lastLoadedAt" to lastLoadedAt,
+                "lastUnloadedAt" to lastUnloadedAt,
+                "lastError" to lastError,
+                "lastErrorAt" to lastErrorAt,
+                "lastLogAt" to lastLogAt,
+                "lastLogLevel" to lastLogLevel,
+                "lastLogMessage" to lastLogMessage,
+                "logCount" to logCount,
+                "recordCount" to recordCount,
+                "lastRecordAt" to lastRecordAt,
+            )
+        }
+
+        fun clearLoaded() {
+            if (loadedPids.isNotEmpty()) {
+                loadedPids.clear()
+                lastUnloadedAt = System.currentTimeMillis()
+            }
+        }
+    }
+
+    private class TestCapture {
+        val lines = java.util.Collections.synchronizedList(ArrayList<String>())
+    }
+
     private val runtimes = HashMap<String, AppRuntime>()
     private val scriptIndex = HashMap<Long, ScriptRef>()
     private val sessionIndex = HashMap<Long, String>()
+    private val scriptStates = HashMap<String, HashMap<String, ScriptStatusState>>()
+    private val testCaptures = ConcurrentHashMap<Long, TestCapture>()
     private val backoffs = HashMap<String, Backoff>()
     private val lastRelaunchAt = HashMap<String, Long>()
     private var lastFrozenLogKey = ""
@@ -86,6 +141,13 @@ class RuntimeManager(
     // ---- FridaEngine.EventListener (frida GLib thread) ----------------------
 
     override fun onScriptMessage(scriptId: Long, message: String, data: ByteArray?) {
+        // Test-run scripts are temporary and captured directly on the frida callback
+        // thread so their console output/errors can be returned synchronously.
+        val capture = testCaptures[scriptId]
+        if (capture != null) {
+            capture.lines.add(message)
+            return
+        }
         post { handleScriptMessage(scriptId, message, data) }
     }
 
@@ -101,9 +163,14 @@ class RuntimeManager(
         val parsed = ScriptLog.parse(message, data)
         val now = System.currentTimeMillis()
 
+        val state = stateOf(ref.pkg, ref.name)
         parsed.log?.let { line ->
             engineLog.log(line.level, line.message, ref.pkg, ref.name)
             recordSink.insertLog(ref.pkg, ref.name, line.level, line.message, now)
+            state.logCount += 1
+            state.lastLogAt = now
+            state.lastLogLevel = line.level
+            state.lastLogMessage = line.message.take(300)
             eventBus.emit(
                 "log",
                 mapOf(
@@ -117,6 +184,13 @@ class RuntimeManager(
             rec.pid = ref.pid
             rec.script = ref.name
             rec.time = now
+            state.recordCount += 1
+            state.lastRecordAt = now
+            if (rec.type == "ERROR") {
+                val detail = rec.result.ifBlank { parsed.log?.message.orEmpty() }.ifBlank { "脚本运行错误" }
+                state.lastError = detail.take(600)
+                state.lastErrorAt = now
+            }
             if (rec.result.length > MAX_FIELD_CHARS) rec.result = rec.result.take(MAX_FIELD_CHARS) + "…"
             if (rec.params.length > MAX_FIELD_CHARS) rec.params = rec.params.take(MAX_FIELD_CHARS) + "…"
             if (rec.stack.length > MAX_FIELD_CHARS) rec.stack = rec.stack.take(MAX_FIELD_CHARS) + "…"
@@ -133,7 +207,10 @@ class RuntimeManager(
         val pkg = sessionIndex.remove(sessionId) ?: return
         val rt = runtimes[pkg] ?: return
         val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId } ?: return
-        session.scripts.values.forEach { scriptIndex.remove(it) }
+        session.scripts.forEach { (name, sid) ->
+            scriptIndex.remove(sid)
+            stateOf(pkg, name).loadedPids.remove(session.pid)
+        }
         session.scripts.clear()
         rt.sessions.remove(session.pid)
         if (rt.mainPid == session.pid) rt.mainPid = rt.sessions.keys.firstOrNull() ?: 0
@@ -178,7 +255,7 @@ class RuntimeManager(
     // ---- attach / detach ---------------------------------------------------
 
     @Synchronized
-    fun attach(pkg: String, reason: String = "manual"): Map<String, Any?> {
+    fun attach(pkg: String, reason: String = "manual", onlyPids: Set<Int>? = null): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         val fs = fuse.state(pkg)
         if (fs.fused) {
@@ -189,10 +266,22 @@ class RuntimeManager(
         val deviceId = server.ensureConnected()
         val includeSub = settings.autoAttachSubprocess && (cfg?.autoAttachSubprocess == true)
         val procs = listProcesses()
-        val pids = ProcessMatch.matchEntries(procs, pkg, includeSub, appUid(pkg), targetLabel(pkg))
-        if (pids.isEmpty()) {
+        val filter = cfg?.processFilter.orEmpty()
+        val matched = ProcessMatch.resolvePids(procs, pkg, includeSub, appUid(pkg), targetLabel(pkg), filter)
+        if (matched.isEmpty()) {
+            val hasFilter = cfg?.processFilter?.isNotBlank() == true
+            if (hasFilter) {
+                throw CoreException(
+                    "APP_NOT_RUNNING",
+                    "$pkg 未找到匹配进程名（过滤：${cfg?.processFilter}）",
+                    "请确认过滤的进程名已出现，或到“注入时机”修改进程名过滤",
+                )
+            }
             throw CoreException("APP_NOT_RUNNING", "$pkg 未在运行", "请先启动目标应用，或在详情页点击“重启应用”")
         }
+        val primaryPid = matched.first()
+        val pids = if (onlyPids != null) matched.filter { it in onlyPids } else matched
+        if (pids.isEmpty()) return runtimeMap(pkg)
         val rt = runtimes.getOrPut(pkg) { AppRuntime(pkg) }
         var lastError: String? = null
         var newSessions = 0
@@ -210,7 +299,7 @@ class RuntimeManager(
                 sessionId = engine.attach(deviceId, pid)
                 val session = SessionState(pkg, pid, sessionId)
                 rt.sessions[pid] = session
-                if (rt.mainPid == 0 || pid == pids.first()) rt.mainPid = pid
+                if (rt.mainPid == 0 || pid == primaryPid) rt.mainPid = pid
                 sessionIndex[sessionId] = pkg
                 val failures = loadScripts(rt, session, null)
                 if (failures > 0 && session.scripts.isEmpty() && hasBundles(pkg)) {
@@ -319,8 +408,11 @@ class RuntimeManager(
             for (sid in rt.sessions.values.map { it.sessionId }.toList()) {
                 sessionIndex.remove(sid)
                 val s = rt.sessions.values.firstOrNull { it.sessionId == sid }
-                s?.scripts?.values?.forEach { scriptIndex.remove(it) }
-                s?.scripts?.values?.forEach { runCatching { engine.destroyScript(it) } }
+                s?.scripts?.forEach { (name, scriptId) ->
+                    scriptIndex.remove(scriptId)
+                    runCatching { engine.destroyScript(scriptId) }
+                    stateOf(rt.pkg, name).loadedPids.remove(s.pid)
+                }
                 rt.sessions.remove(s?.pid)
                 runCatching { engine.detach(sid) }
             }
@@ -340,9 +432,10 @@ class RuntimeManager(
             if (detachNative) runCatching { engine.detach(sessionId) }
             return
         }
-        for (sid in session.scripts.values) {
+        for ((name, sid) in session.scripts) {
             scriptIndex.remove(sid)
             runCatching { engine.destroyScript(sid) }
+            stateOf(rt.pkg, name).loadedPids.remove(session.pid)
         }
         session.scripts.clear()
         rt.sessions.remove(session.pid)
@@ -379,15 +472,26 @@ class RuntimeManager(
             session.scripts.remove(b.name)?.let { old ->
                 scriptIndex.remove(old)
                 runCatching { engine.destroyScript(old) }
+                stateOf(rt.pkg, b.name).loadedPids.remove(session.pid)
             }
+            val now = System.currentTimeMillis()
             try {
                 val sid = engine.loadScript(session.sessionId, b.source, b.name)
                 session.scripts[b.name] = sid
                 scriptIndex[sid] = ScriptRef(rt.pkg, b.name, session.pid)
+                val st = stateOf(rt.pkg, b.name)
+                st.loadedPids.add(session.pid)
+                st.lastLoadedAt = now
+                st.lastError = ""
+                st.lastErrorAt = 0L
             } catch (t: Throwable) {
                 failures++
-                val msg = t.message ?: "script load failed"
+                val msg = (t.message ?: "script load failed").take(600)
                 engineLog.warn("script ${b.name} failed to load for ${rt.pkg}: $msg", rt.pkg, b.name)
+                val st = stateOf(rt.pkg, b.name)
+                st.loadedPids.remove(session.pid)
+                st.lastError = msg
+                st.lastErrorAt = now
                 val saved = recordSink.insert(
                     Record(pkg = rt.pkg, pid = session.pid, type = "ERROR", subType = "load", script = b.name, result = msg)
                 )
@@ -402,6 +506,7 @@ class RuntimeManager(
                 session.scripts.remove(name)?.let { old ->
                     scriptIndex.remove(old)
                     runCatching { engine.destroyScript(old) }
+                    stateOf(rt.pkg, name).loadedPids.remove(session.pid)
                 }
             }
         }
@@ -440,6 +545,7 @@ class RuntimeManager(
                     scriptIndex.remove(sid)
                     runCatching { engine.destroyScript(sid) }
                 }
+                stateOf(pkg, name).loadedPids.remove(session.pid)
             }
         }
         onStatusChanged()
@@ -454,7 +560,10 @@ class RuntimeManager(
                 scriptIndex.remove(sid)
                 runCatching { engine.destroyScript(sid) }
             }
+            stateOf(pkg, name).loadedPids.remove(session.pid)
         }
+        stateOf(pkg, name).lastError = ""
+        stateOf(pkg, name).lastErrorAt = 0L
         onStatusChanged()
     }
 
@@ -601,6 +710,157 @@ class RuntimeManager(
         engineLog.info("fuse cleared for $pkg")
         onStatusChanged()
         return runtimeMap(pkg)
+    }
+
+    @Synchronized
+    fun setAppInjectTiming(pkg: String, delaySec: Int, processFilter: String): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val prev = configStore.getAppConfig(pkg)
+            ?: AppConfig(pkg = pkg, appName = targetLabel(pkg).ifBlank { pkg })
+        val next = prev.copy(
+            injectDelaySec = InjectTimingRules.normalizeDelay(delaySec),
+            processFilter = InjectTimingRules.normalizeFilter(processFilter),
+        )
+        configStore.saveAppConfig(next)
+        backoffs.remove(pkg)
+        engineLog.info(
+            "inject timing for $pkg: delay=${next.injectDelaySec}s, filter=${next.processFilter.ifBlank { "(default)" }}"
+        )
+        onStatusChanged()
+        return runtimeMap(pkg) + ("config" to next.toJson().toMap())
+    }
+
+    // ---- per-script runtime status / test run --------------------------------
+
+    private fun stateOf(pkg: String, name: String): ScriptStatusState =
+        scriptStates.getOrPut(pkg) { HashMap() }.getOrPut(name) { ScriptStatusState() }
+
+    @Synchronized
+    fun scriptStatus(pkg: String, name: String): Map<String, Any?> = stateOf(pkg, name).snapshot()
+
+    @Synchronized
+    fun scriptStatuses(pkg: String): Map<String, Map<String, Any?>> =
+        scriptStates[pkg]?.mapValues { it.value.snapshot() } ?: emptyMap()
+
+    @Synchronized
+    fun forgetScriptStatus(pkg: String, name: String) {
+        scriptStates[pkg]?.remove(name)
+    }
+
+    /**
+     * One-shot trial run of unsaved editor code against the live target sessions:
+     * attaches first when needed, loads the script as a temporary Frida script (never
+     * persisted), captures console/send/errors for [holdMs], then destroys it.
+     * Static syntax errors are returned as `{ok:false, stage:"syntax"}` without
+     * touching the target.
+     */
+    @Synchronized
+    fun testRunScript(pkg: String, rawName: String, code: String, holdMs: Long = 700L): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        if (code.isBlank()) throw CoreException("EMPTY_CODE", "脚本内容为空")
+        val syntax = JsSyntaxCheck.check(code)
+        if (!syntax.ok) {
+            return mapOf(
+                "ok" to false, "stage" to "syntax", "error" to syntax.error,
+                "line" to syntax.line, "column" to syntax.column,
+                "loadedPids" to emptyList<Int>(), "logs" to emptyList<Any>(), "errors" to listOf(
+                    mapOf("kind" to "syntax", "message" to syntax.error)
+                ),
+            )
+        }
+        val displayName = rawName.takeIf { it.isNotBlank() } ?: "test.js"
+        var rt = runtimes[pkg]
+        if (rt == null || rt.sessions.isEmpty()) {
+            try {
+                attach(pkg, "test")
+            } catch (t: Throwable) {
+                val ce = t as? CoreException
+                return mapOf(
+                    "ok" to false, "stage" to "attach",
+                    "error" to (ce?.message ?: t.message ?: "注入失败"),
+                    "hint" to (ce?.hint ?: ""),
+                )
+            }
+            rt = runtimes[pkg]
+        }
+        if (rt == null || rt.sessions.isEmpty()) {
+            return mapOf("ok" to false, "stage" to "attach", "error" to "没有可用的目标会话")
+        }
+        val settings = settingsProvider()
+        val prelude = if (settings.prelude) scriptManager.prelude() else ""
+        val source = scriptManager.compose(prelude, code)
+        val loads = ArrayList<Pair<SessionState, Long>>()
+        val captures = ArrayList<TestCapture>()
+        var firstLoadError = ""
+        try {
+            for (session in rt.sessions.values.toList()) {
+                val cap = TestCapture()
+                try {
+                    val sid = engine.loadScript(session.sessionId, source, "test:$displayName") { id ->
+                        testCaptures[id] = cap
+                    }
+                    loads.add(session to sid)
+                    captures.add(cap)
+                } catch (t: Throwable) {
+                    if (firstLoadError.isBlank()) firstLoadError = (t.message ?: "script load failed").take(600)
+                }
+            }
+            if (loads.isEmpty()) {
+                return mapOf(
+                    "ok" to false, "stage" to "load",
+                    "error" to firstLoadError.ifBlank { "脚本加载失败" },
+                    "loadedPids" to emptyList<Int>(),
+                )
+            }
+            try {
+                Thread.sleep(holdMs.coerceIn(100L, 3000L))
+            } catch (_: InterruptedException) {
+            }
+        } finally {
+            for ((_, sid) in loads) {
+                testCaptures.remove(sid)
+                runCatching { engine.destroyScript(sid) }
+            }
+        }
+        val logs = ArrayList<Map<String, Any?>>()
+        val errors = ArrayList<Map<String, Any?>>()
+        for (cap in captures) {
+            val snapshot = synchronized(cap.lines) { cap.lines.toList() }
+            for (raw in snapshot) {
+                val parsed = ScriptLog.parse(raw, null)
+                parsed.log?.let { line ->
+                    if (line.message.startsWith("[AndHook] prelude:") && line.level != "error") return@let
+                    logs.add(mapOf("level" to line.level, "message" to line.message))
+                    if (line.level == "error" && parsed.record?.type != "ERROR") {
+                        errors.add(mapOf("kind" to "log", "message" to line.message))
+                    }
+                }
+                parsed.record?.let { rec ->
+                    val title = listOf(rec.className, rec.methodName).filter { it.isNotBlank() }.joinToString("#")
+                    if (rec.type == "ERROR") {
+                        val detail = rec.result.ifBlank { "脚本运行错误" }
+                        errors.add(mapOf("kind" to "error", "message" to detail, "stack" to rec.stack.take(1000)))
+                        if (parsed.log?.level != "error") {
+                            logs.add(mapOf("level" to "error", "message" to "[ERROR] $detail"))
+                        }
+                    } else {
+                        val summary = rec.result.ifBlank { rec.params }
+                        val text = ("[${rec.type}] " + (if (title.isNotBlank()) "$title " else "") + summary).trim()
+                        logs.add(mapOf("level" to "info", "message" to text))
+                    }
+                }
+            }
+        }
+        val ok = errors.isEmpty()
+        val result = LinkedHashMap<String, Any?>()
+        result["ok"] = ok
+        result["stage"] = "done"
+        result["loadedPids"] = loads.map { it.first.pid }
+        result["logs"] = logs.takeLast(100)
+        result["errors"] = errors.take(20)
+        result["messageCount"] = logs.size
+        if (firstLoadError.isNotBlank()) result["warning"] = firstLoadError
+        return result
     }
 
     // ---- read side ------------------------------------------------------------

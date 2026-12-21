@@ -7,6 +7,8 @@ import 'package:andhook/core/theme.dart';
 import 'package:andhook/core/widgets/common.dart';
 import 'package:andhook/features/home/home_page.dart';
 import 'package:andhook/features/logs/logs_page.dart';
+import 'package:andhook/features/app_detail/app_detail_page.dart';
+import 'package:andhook/features/script_edit/script_edit_page.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -16,6 +18,7 @@ class _FakeBridge implements CoreBridge {
   final bool reverseApps;
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final calls = <String>[];
+  final lastArgs = <String, Map<String, dynamic>?>{};
 
   void emit(Map<String, dynamic> ev) => _events.add(ev);
 
@@ -25,6 +28,7 @@ class _FakeBridge implements CoreBridge {
   @override
   Future<dynamic> invoke(String method, [Map<String, dynamic>? args]) async {
     calls.add(method);
+    lastArgs[method] = args == null ? null : Map<String, dynamic>.from(args);
     switch (method) {
       case 'getSettings':
         return Settings.defaults().copyWith(mcpToken: 'a' * 48).toJson();
@@ -34,7 +38,7 @@ class _FakeBridge implements CoreBridge {
           'root': {'active': true, 'suPresent': true, 'manager': 'Magisk', 'reason': '已获得 root 授权', 'checkedAt': 1},
           'server': {'connected': true, 'version': '17.32.1', 'host': '127.0.0.1', 'port': 8848},
           'embedded': {'running': false, 'pid': 0, 'port': 27042},
-          'mcp': {'running': true, 'port': 18082, 'lan': false, 'toolCount': 49, 'tokenFingerprint': 'abcdef012345', 'requests': 3},
+          'mcp': {'running': true, 'port': 18082, 'lan': false, 'toolCount': 53, 'tokenFingerprint': 'abcdef012345', 'requests': 3},
           'apps': [],
           'fridaVersion': '17.32.1',
           'serviceRunning': true,
@@ -71,6 +75,75 @@ class _FakeBridge implements CoreBridge {
         return {'apps': reverseApps ? apps.reversed.toList() : apps};
       case 'appSetEnabled':
         return {'ok': true};
+      case 'appGet':
+        return {
+          'pkg': 'com.demo.one',
+          'label': 'Demo One',
+          'installed': true,
+          'config': {
+            'pkg': 'com.demo.one',
+            'appName': 'Demo One',
+            'enabled': true,
+            'autoAttach': true,
+            'autoAttachSubprocess': false,
+            'injectDelaySec': 3,
+            'processFilter': 'com.demo.one:push',
+          },
+          'runtime': {'injected': false, 'pid': 0, 'fuse': false, 'lastError': ''},
+        };
+      case 'hookList':
+        return {'hooks': []};
+      case 'listScripts':
+        return {
+          'scripts': [
+            {
+              'name': 'ssl.js', 'enabled': true, 'size': 120, 'updatedAt': 1000,
+              'loaded': true, 'status': 'loaded', 'loadedPids': [4321],
+              'logCount': 2, 'recordCount': 1, 'lastLogMessage': 'hook ready',
+              'lastLogLevel': 'info', 'lastError': '',
+            },
+            {
+              'name': 'bad.js', 'enabled': true, 'size': 40, 'updatedAt': 2000,
+              'loaded': false, 'status': 'failed', 'loadedPids': [],
+              'logCount': 0, 'recordCount': 0,
+              'lastError': 'SyntaxError: boom', 'lastErrorAt': 3000,
+            },
+          ]
+        };
+      case 'extensionGet':
+        return {
+          'extensions': {},
+          'catalog': {'groups': [], 'switches': []},
+        };
+      case 'recordList':
+        return {'items': []};
+      case 'logList':
+        final all = [
+          {'id': 1, 'ts': 1766300000000, 'pkg': 'com.demo.one', 'script': 'ssl.js', 'level': 'info', 'message': 'hook ready'},
+          {'id': 2, 'ts': 1766300001000, 'pkg': 'com.demo.one', 'script': 'ssl.js', 'level': 'error', 'message': 'ssl failed'},
+          {'id': 3, 'ts': 1766300002000, 'pkg': 'com.demo.one', 'script': 'other.js', 'level': 'info', 'message': 'other msg'},
+        ];
+        final script = args?['script'];
+        final level = args?['level'];
+        return {
+          'items': all.where((e) => (script == null || e['script'] == script) && (level == null || e['level'] == level)).toList(),
+        };
+      case 'scriptCheck':
+        final code = '${args?['code'] ?? ''}';
+        if (code.contains('BROKEN')) {
+          return {'ok': false, 'error': "意外的 '}'，没有匹配的 '{'", 'line': 2, 'column': 1};
+        }
+        return {'ok': true, 'error': '', 'line': 0, 'column': 0};
+      case 'scriptTestRun':
+        return {
+          'ok': true,
+          'stage': 'done',
+          'loadedPids': [4321],
+          'logs': [
+            {'level': 'info', 'message': 'hook ready'},
+          ],
+          'errors': [],
+        };
       case 'getEngineLogs':
         return {
           'items': [
@@ -212,5 +285,98 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pumpAndSettle();
     expect(bridge.calls.where((c) => c == 'appList').length, before + 1);
+  });
+
+  testWidgets('ScriptEditPage prechecks syntax and runs one-tap trial on unsaved code', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: const MaterialApp(home: ScriptEditPage(pkg: 'com.demo.one')),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('语法预检'), findsOneWidget);
+    expect(find.text('一键试跑'), findsOneWidget);
+
+    // A broken script is reported with line/column info by the pre-check.
+    await tester.enterText(find.byType(TextField).last, 'function f() {\n  BROKEN');
+    await tester.tap(find.text('语法预检'));
+    await tester.pumpAndSettle();
+    expect(find.text('语法预检未通过'), findsOneWidget);
+    expect(find.textContaining('第 2 行，第 1 列'), findsOneWidget);
+    await tester.tap(find.text('知道了'));
+    await tester.pumpAndSettle();
+
+    // A valid script passes pre-check and the trial run shows captured output.
+    await tester.enterText(find.byType(TextField).last, 'console.log("hello")');
+    await tester.tap(find.text('语法预检'));
+    await tester.pumpAndSettle();
+    expect(find.text('语法预检通过'), findsOneWidget);
+
+    await tester.tap(find.text('一键试跑'));
+    await tester.pumpAndSettle();
+    expect(find.text('试跑成功'), findsOneWidget);
+    expect(find.textContaining('已加载到目标会话 PID：4321'), findsOneWidget);
+    expect(find.textContaining('[info] hook ready'), findsOneWidget);
+    expect(bridge.calls.where((c) => c == 'scriptTestRun').length, 1);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('AppDetailPage shows script status, filters logs per script and saves inject timing', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.binding.setSurfaceSize(const Size(430, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: const MaterialApp(home: AppDetailPage(pkg: 'com.demo.one')),
+    ));
+    await tester.pumpAndSettle();
+
+    // Header shows configured injection timing.
+    expect(find.text('延迟 3s'), findsOneWidget);
+    expect(find.textContaining('仅进程 com.demo.one:push'), findsOneWidget);
+
+    // Scripts tab shows per-script runtime status, PID, last error and counters.
+    await tester.tap(find.text('脚本 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('运行中'), findsOneWidget);
+    expect(find.text('异常'), findsOneWidget);
+    expect(find.textContaining('最近错误：SyntaxError: boom'), findsOneWidget);
+    expect(find.textContaining('PID 4321'), findsOneWidget);
+    expect(find.textContaining('日志 2 · 记录 1'), findsOneWidget);
+
+    // "查看日志" jumps to the Logs tab pre-filtered to ssl.js.
+    await tester.tap(find.byType(PopupMenuButton<String>).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('查看日志'));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['logList']?['script'], 'ssl.js');
+    expect(find.textContaining('hook ready'), findsOneWidget);
+    expect(find.textContaining('ssl failed'), findsOneWidget);
+    expect(find.textContaining('other msg'), findsNothing);
+
+    // Level filter narrows to errors.
+    await tester.tap(find.text('错误'));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['logList']?['level'], 'error');
+    expect(find.textContaining('ssl failed'), findsOneWidget);
+    expect(find.textContaining('hook ready'), findsNothing);
+
+    // Reset clears both script and level filters.
+    await tester.tap(find.text('重置过滤'));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['logList']?['level'], isNull);
+    expect(find.textContaining('other msg'), findsOneWidget);
+
+    // Inject timing dialog saves delay + process filter.
+    await tester.tap(find.text('注入时机'));
+    await tester.pumpAndSettle();
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), '5');
+    await tester.enterText(fields.at(1), 'com.demo.one:*');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['appSetInjectTiming']?['delaySec'], 5);
+    expect(bridge.lastArgs['appSetInjectTiming']?['processFilter'], 'com.demo.one:*');
   });
 }

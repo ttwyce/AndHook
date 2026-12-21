@@ -22,7 +22,7 @@ class AppDetailPage extends ConsumerStatefulWidget {
   ConsumerState<AppDetailPage> createState() => _AppDetailPageState();
 }
 
-class _AppDetailPageState extends ConsumerState<AppDetailPage> {
+class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTickerProviderStateMixin {
   Map<String, dynamic> _detail = {};
   List<Map<String, dynamic>> _hooks = [];
   List<Script> _scripts = [];
@@ -35,12 +35,17 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
   String? _action;
   Timer? _debounce;
   StreamSubscription<Map<String, dynamic>>? _sub;
+  late final TabController _tabs;
+  String _logScriptFilter = '';
+  String _logLevelFilter = '';
+  String _recordScriptFilter = '';
 
   String get pkg => widget.pkg;
 
   @override
   void initState() {
     super.initState();
+    _tabs = TabController(length: 5, vsync: this);
     _loadAll();
     _sub = ref.read(bridgeProvider).events.listen((ev) {
       final t = ev['type'];
@@ -59,6 +64,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
   void dispose() {
     _debounce?.cancel();
     _sub?.cancel();
+    _tabs.dispose();
     super.dispose();
   }
 
@@ -83,7 +89,12 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
         bridge.invoke('listScripts', {'pkg': pkg}),
         bridge.invoke('extensionGet', {'pkg': pkg}),
         bridge.invoke('recordList', {'pkg': pkg, 'limit': 50}),
-        bridge.invoke('logList', {'pkg': pkg, 'limit': 100}),
+        bridge.invoke('logList', {
+          'pkg': pkg,
+          'limit': 100,
+          if (_logScriptFilter.isNotEmpty) 'script': _logScriptFilter,
+          if (_logLevelFilter.isNotEmpty) 'level': _logLevelFilter,
+        }),
       ]);
       if (!mounted) return;
       final ext = asMap(results[3]);
@@ -158,6 +169,29 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
         await _loadAll(silent: true);
       });
 
+  Future<void> _editInjectTiming() async {
+    final cfg = asMap(_detail['config']);
+    final result = await showDialog<({int delay, String filter})>(
+      context: context,
+      builder: (ctx) => _InjectTimingDialog(
+        delaySec: cfg['injectDelaySec'] is num ? (cfg['injectDelaySec'] as num).toInt() : 0,
+        processFilter: '${cfg['processFilter'] ?? ''}',
+      ),
+    );
+    if (result == null || !mounted) return;
+    await _runAction('injectTiming', () async {
+      final r = await _invoke('appSetInjectTiming', {
+        'pkg': pkg,
+        'delaySec': result.delay,
+        'processFilter': result.filter,
+      });
+      if (r != null && mounted) showSnack(context, '注入时机已保存');
+      await _loadAll(silent: true);
+    });
+  }
+
+  String _shortText(String v, [int max = 26]) => v.length <= max ? v : '${v.substring(0, max)}…';
+
   // ---- hook actions ---------------------------------------------------------
 
   Future<void> _toggleHook(Map<String, dynamic> h, bool v) async {
@@ -211,6 +245,16 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
     await _invoke('scriptReload', {'pkg': pkg, 'name': ?name});
     if (mounted) showSnack(context, name == null ? '已重载全部脚本' : '已重载 $name');
     await _loadAll(silent: true);
+  }
+
+  void _openScriptLogs(String name) {
+    setState(() {
+      _logScriptFilter = name;
+      _logLevelFilter = '';
+      _recordScriptFilter = name;
+    });
+    _tabs.animateTo(4);
+    _loadAll(silent: true);
   }
 
   Future<void> _deleteScript(Script s) async {
@@ -288,20 +332,11 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
   }
 
   Future<String?> _askScriptName(String initial) async {
-    final ctrl = TextEditingController(text: initial);
-    final ok = await showDialog<bool>(
+    final name = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('脚本文件名'),
-        content: TextField(controller: ctrl, autofocus: true, decoration: const InputDecoration(hintText: 'my_hook.js')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('确定')),
-        ],
-      ),
+      builder: (ctx) => _ScriptNameDialog(initial: initial),
     );
-    final name = ctrl.text.trim();
-    if (ok != true || name.isEmpty) return null;
+    if (name == null || name.isEmpty) return null;
     return name.endsWith('.js') ? name : '$name.js';
   }
 
@@ -359,9 +394,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
   Widget build(BuildContext context) {
     final s = ref.watch(stringsProvider);
     final label = '${_detail['label'] ?? pkg}';
-    return DefaultTabController(
-      length: 5,
-      child: Scaffold(
+    return Scaffold(
         appBar: AppBar(
           title: Row(
             children: [
@@ -382,6 +415,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
             IconButton(icon: const Icon(Icons.refresh), tooltip: s.refresh, onPressed: () => _loadAll(silent: true)),
           ],
           bottom: TabBar(
+            controller: _tabs,
             isScrollable: true,
             tabAlignment: TabAlignment.start,
             tabs: [
@@ -402,6 +436,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
                       _header(context, s),
                       Expanded(
                         child: TabBarView(
+                          controller: _tabs,
                           children: [
                             _hooksTab(context, s),
                             _scriptsTab(context, s),
@@ -413,7 +448,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
                       ),
                     ],
                   ),
-      ),
     );
   }
 
@@ -425,6 +459,8 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
     final fuse = rt['fuse'] == true;
     final lastError = '${rt['lastError'] ?? ''}';
     final pid = (rt['pid'] is int) ? rt['pid'] as int : 0;
+    final delaySec = cfg['injectDelaySec'] is num ? (cfg['injectDelaySec'] as num).toInt() : 0;
+    final processFilter = '${cfg['processFilter'] ?? ''}';
     return SectionCard(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
       child: Column(
@@ -437,7 +473,16 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
               icon: injected ? Icons.bolt : Icons.circle_outlined,
             ),
             if (cfg['enabled'] == true) Pill(label: s.enabled, color: scheme.primary),
+            if (delaySec > 0) Pill(label: '延迟 ${delaySec}s', color: scheme.tertiary, icon: Icons.timer_outlined),
+            if (processFilter.isNotEmpty) Pill(label: '仅进程 ${_shortText(processFilter)}', color: scheme.secondary, icon: Icons.filter_alt_outlined),
             if (fuse) const Pill(label: '已熔断', color: Colors.red, icon: Icons.warning_amber),
+            ActionChip(
+              avatar: const Icon(Icons.schedule, size: 16),
+              label: const Text('注入时机', style: TextStyle(fontSize: 12)),
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              onPressed: _action != null ? null : _editInjectTiming,
+            ),
             if (_detail['installed'] != true) Pill(label: s.t('未安装', 'Missing'), color: Colors.orange),
           ]),
           if (fuse && '${rt['fuseReason'] ?? ''}'.isNotEmpty)
@@ -565,6 +610,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
 
   Widget _scriptsTab(BuildContext context, S s) {
     final scheme = Theme.of(context).colorScheme;
+    final scripts = List<Script>.of(_scripts);
     return Column(children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
@@ -589,14 +635,27 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
         ]),
       ),
       Expanded(
-        child: _scripts.isEmpty
+        child: scripts.isEmpty
             ? EmptyState(icon: Icons.code_off, title: s.noScripts, subtitle: s.t('新建、从模板创建，或从文件 / 剪贴板导入脚本', 'Create, use a template, or import from a file / clipboard'))
             : ListView.builder(
                 padding: const EdgeInsets.only(bottom: 24),
-                itemCount: _scripts.length,
+                itemCount: scripts.length,
                 itemBuilder: (ctx, i) {
-                  final sc = _scripts[i];
+                  final sc = scripts[i];
+                  final hasError = sc.lastError.isNotEmpty;
+                  final pids = sc.loadedPids.join(', ');
+                  final statusColor = hasError
+                      ? Colors.red
+                      : sc.loaded
+                          ? Colors.green
+                          : scheme.outline;
+                  final statusLabel = hasError
+                      ? '异常'
+                      : sc.loaded
+                          ? '运行中'
+                          : (sc.enabled || sc.generated ? '未加载' : '已停用');
                   return ListTile(
+                    isThreeLine: hasError || sc.lastLogMessage.isNotEmpty,
                     onTap: () {
                       if (sc.generated) {
                         _showGenerated();
@@ -604,36 +663,63 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
                         context.push('/app/${Uri.encodeComponent(pkg)}/script?name=${Uri.encodeComponent(sc.name)}');
                       }
                     },
-                    leading: Icon(sc.generated ? Icons.auto_awesome : Icons.description_outlined, color: sc.generated ? scheme.primary : null),
+                    leading: Icon(
+                      sc.generated ? Icons.auto_awesome : (hasError ? Icons.error_outline : Icons.description_outlined),
+                      color: hasError ? scheme.error : (sc.loaded ? Colors.green : (sc.generated ? scheme.primary : null)),
+                    ),
                     title: Row(children: [
                       Flexible(child: Text(sc.name, overflow: TextOverflow.ellipsis)),
                       if (sc.generated) Padding(padding: const EdgeInsets.only(left: 6), child: Pill(label: s.t('生成', 'Generated'), color: scheme.primary)),
-                      if (sc.loaded) Padding(padding: const EdgeInsets.only(left: 4), child: Pill(label: s.t('已加载', 'Loaded'), color: Colors.green)),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Pill(
+                          label: statusLabel,
+                          color: statusColor,
+                          icon: hasError ? Icons.error_outline : (sc.loaded ? Icons.check_circle : Icons.circle_outlined),
+                        ),
+                      ),
                     ]),
-                    subtitle: Text(
-                      '${formatBytes(sc.size)} · ${formatTime(sc.updatedAt)}${sc.lastError.isNotEmpty ? ' · ${sc.lastError}' : ''}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: sc.lastError.isNotEmpty ? scheme.error : scheme.outline),
-                    ),
+                    subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      if (hasError)
+                        Text(
+                          '最近错误：${sc.lastError}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: scheme.error),
+                        )
+                      else if (sc.lastLogMessage.isNotEmpty)
+                        Text(
+                          '最近日志：${sc.lastLogMessage}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+                        ),
+                      Text(
+                        '${sc.loaded && pids.isNotEmpty ? 'PID $pids · ' : ''}日志 ${sc.logCount} · 记录 ${sc.recordCount} · ${formatBytes(sc.size)} · ${formatTime(sc.updatedAt)}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11, color: scheme.outline),
+                      ),
+                    ]),
                     trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                       Switch(
                         value: sc.generated ? sc.loaded : sc.enabled,
                         onChanged: sc.generated ? null : (v) => _toggleScript(sc, v),
                       ),
-                      if (!sc.generated)
-                        PopupMenuButton<String>(
-                          onSelected: (v) {
-                            if (v == 'edit') context.push('/app/${Uri.encodeComponent(pkg)}/script?name=${Uri.encodeComponent(sc.name)}');
-                            if (v == 'reload') _reloadScript(sc.name);
-                            if (v == 'delete') _deleteScript(sc);
-                          },
-                          itemBuilder: (c) => const [
-                            PopupMenuItem(value: 'edit', child: Text('编辑')),
-                            PopupMenuItem(value: 'reload', child: Text('热重载')),
-                            PopupMenuItem(value: 'delete', child: Text('删除')),
-                          ],
-                        ),
+                      PopupMenuButton<String>(
+                        onSelected: (v) {
+                          if (v == 'edit') context.push('/app/${Uri.encodeComponent(pkg)}/script?name=${Uri.encodeComponent(sc.name)}');
+                          if (v == 'reload') _reloadScript(sc.name);
+                          if (v == 'logs') _openScriptLogs(sc.name);
+                          if (v == 'delete') _deleteScript(sc);
+                        },
+                        itemBuilder: (c) => [
+                          if (!sc.generated) const PopupMenuItem(value: 'edit', child: Text('编辑')),
+                          const PopupMenuItem(value: 'reload', child: Text('热重载')),
+                          const PopupMenuItem(value: 'logs', child: Text('查看日志')),
+                          if (!sc.generated) const PopupMenuItem(value: 'delete', child: Text('删除')),
+                        ],
+                      ),
                     ]),
                   );
                 },
@@ -727,45 +813,119 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
 
   Widget _recordsTab(BuildContext context, S s) {
     final scheme = Theme.of(context).colorScheme;
-    if (_records.isEmpty) return EmptyState(icon: Icons.receipt_long, title: s.noRecords);
-    return ListView.builder(
-      padding: const EdgeInsets.only(bottom: 24),
-      itemCount: _records.length,
-      itemBuilder: (ctx, i) {
-        final r = _records[i];
-        return ListTile(
-          dense: true,
-          leading: Icon(
-            r.read ? Icons.check_circle_outline : Icons.fiber_manual_record,
-            size: 18,
-            color: r.read ? scheme.outline : scheme.primary,
+    final scriptNames = <String>{
+      for (final r in _records)
+        if (r.script.isNotEmpty) r.script,
+      if (_recordScriptFilter.isNotEmpty) _recordScriptFilter,
+    }.toList()..sort();
+    final filtered = _recordScriptFilter.isEmpty
+        ? _records
+        : _records.where((r) => r.script == _recordScriptFilter).toList();
+    return Column(children: [
+      if (scriptNames.isNotEmpty)
+        SizedBox(
+          height: 40,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  label: const Text('全部脚本', style: TextStyle(fontSize: 12)),
+                  visualDensity: VisualDensity.compact,
+                  selected: _recordScriptFilter.isEmpty,
+                  onSelected: (_) => setState(() => _recordScriptFilter = ''),
+                ),
+              ),
+              for (final name in scriptNames)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: Text(name, style: const TextStyle(fontSize: 12)),
+                    visualDensity: VisualDensity.compact,
+                    selected: _recordScriptFilter == name,
+                    onSelected: (_) => setState(() => _recordScriptFilter = name),
+                  ),
+                ),
+            ],
           ),
-          title: Row(children: [
-            Pill(label: r.type, color: scheme.primary),
-            if (r.subType.isNotEmpty) Padding(padding: const EdgeInsets.only(left: 4), child: Pill(label: r.subType, color: scheme.secondary)),
-            const SizedBox(width: 6),
-            Expanded(child: Text(r.title, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13))),
-            if (r.marked) Icon(Icons.bookmark, size: 14, color: Colors.orange),
-          ]),
-          subtitle: Text(
-            [if (r.result.isNotEmpty) r.result, if (r.params.isNotEmpty) r.params, formatTime(r.time)].join(' · '),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 11),
-          ),
-          onTap: () => showRecordDetail(context, ref, r, onChanged: () => _loadAll(silent: true)),
-        );
-      },
-    );
+        ),
+      Expanded(
+        child: filtered.isEmpty
+            ? EmptyState(
+                icon: Icons.receipt_long,
+                title: _recordScriptFilter.isEmpty ? s.noRecords : '该脚本暂无记录',
+                subtitle: _recordScriptFilter.isEmpty ? '' : '当前筛选：$_recordScriptFilter',
+              )
+            : ListView.builder(
+                padding: const EdgeInsets.only(bottom: 24),
+                itemCount: filtered.length,
+                itemBuilder: (ctx, i) {
+                  final r = filtered[i];
+                  return ListTile(
+                    dense: true,
+                    leading: Icon(
+                      r.read ? Icons.check_circle_outline : Icons.fiber_manual_record,
+                      size: 18,
+                      color: r.read ? scheme.outline : scheme.primary,
+                    ),
+                    title: Row(children: [
+                      Pill(label: r.type, color: scheme.primary),
+                      if (r.subType.isNotEmpty) Padding(padding: const EdgeInsets.only(left: 4), child: Pill(label: r.subType, color: scheme.secondary)),
+                      const SizedBox(width: 6),
+                      Expanded(child: Text(r.title, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13))),
+                      if (r.marked) Icon(Icons.bookmark, size: 14, color: Colors.orange),
+                    ]),
+                    subtitle: Text(
+                      [if (r.script.isNotEmpty) r.script, if (r.result.isNotEmpty) r.result, if (r.params.isNotEmpty) r.params, formatTime(r.time)].join(' · '),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    onTap: () => showRecordDetail(context, ref, r, onChanged: () => _loadAll(silent: true)),
+                  );
+                },
+              ),
+      ),
+    ]);
+  }
+
+  void _setLogFilter({String? script, String? level}) {
+    final nextScript = script ?? _logScriptFilter;
+    final nextLevel = level ?? _logLevelFilter;
+    if (nextScript == _logScriptFilter && nextLevel == _logLevelFilter) return;
+    setState(() {
+      _logScriptFilter = nextScript;
+      _logLevelFilter = nextLevel;
+    });
+    _loadAll(silent: true);
   }
 
   Widget _logsTab(BuildContext context, S s) {
     final scheme = Theme.of(context).colorScheme;
+    final logs = List<LogLine>.of(_logs);
+    final scriptNames = <String>{
+      for (final sc in _scripts) sc.name,
+      for (final l in logs)
+        if (l.script.isNotEmpty) l.script,
+      if (_logScriptFilter.isNotEmpty) _logScriptFilter,
+    }.toList()..sort();
+    final filterActive = _logScriptFilter.isNotEmpty || _logLevelFilter.isNotEmpty;
+    const levels = [('', '全部级别'), ('error', '错误'), ('warn', '警告'), ('info', '信息')];
     return Column(children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
         child: Row(children: [
-          Text('${_logs.length} 条日志', style: Theme.of(context).textTheme.bodySmall),
+          Text(
+            '${logs.length} 条日志${filterActive ? '（已过滤）' : ''}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          if (filterActive)
+            TextButton(
+              onPressed: () => _setLogFilter(script: '', level: ''),
+              child: const Text('重置过滤', style: TextStyle(fontSize: 12)),
+            ),
           const Spacer(),
           TextButton.icon(
             icon: const Icon(Icons.delete_sweep_outlined, size: 18),
@@ -779,14 +939,67 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
           ),
         ]),
       ),
+      SizedBox(
+        height: 38,
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: ChoiceChip(
+                label: const Text('全部脚本', style: TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                selected: _logScriptFilter.isEmpty,
+                onSelected: (_) => _setLogFilter(script: ''),
+              ),
+            ),
+            for (final name in scriptNames)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  label: Text(name, style: const TextStyle(fontSize: 12)),
+                  visualDensity: VisualDensity.compact,
+                  selected: _logScriptFilter == name,
+                  onSelected: (_) => _setLogFilter(script: name),
+                ),
+              ),
+          ],
+        ),
+      ),
+      SizedBox(
+        height: 36,
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          children: [
+            for (final lv in levels)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  label: Text(lv.$2, style: const TextStyle(fontSize: 12)),
+                  visualDensity: VisualDensity.compact,
+                  selected: _logLevelFilter == lv.$1,
+                  onSelected: (_) => _setLogFilter(level: lv.$1),
+                ),
+              ),
+          ],
+        ),
+      ),
       Expanded(
-        child: _logs.isEmpty
-            ? EmptyState(icon: Icons.article_outlined, title: s.t('暂无日志', 'No logs'))
+        child: logs.isEmpty
+            ? EmptyState(
+                icon: Icons.article_outlined,
+                title: filterActive ? '当前过滤条件下暂无日志' : s.t('暂无日志', 'No logs'),
+                subtitle: filterActive
+                    ? '脚本：${_logScriptFilter.isEmpty ? '全部' : _logScriptFilter} · 级别：${_logLevelFilter.isEmpty ? '全部' : _logLevelFilter}'
+                    : '',
+              )
             : ListView.builder(
                 padding: const EdgeInsets.only(bottom: 24),
-                itemCount: _logs.length,
+                itemCount: logs.length,
                 itemBuilder: (ctx, i) {
-                  final l = _logs[i];
+                  final l = logs[i];
                   final err = l.level == 'error';
                   return ListTile(
                     dense: true,
@@ -797,5 +1010,149 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
               ),
       ),
     ]);
+  }
+}
+
+
+class _InjectTimingDialog extends StatefulWidget {
+  const _InjectTimingDialog({required this.delaySec, required this.processFilter});
+  final int delaySec;
+  final String processFilter;
+
+  @override
+  State<_InjectTimingDialog> createState() => _InjectTimingDialogState();
+}
+
+class _InjectTimingDialogState extends State<_InjectTimingDialog> {
+  late final TextEditingController _delayCtrl = TextEditingController(text: '${widget.delaySec}');
+  late final TextEditingController _filterCtrl = TextEditingController(text: widget.processFilter);
+  String? _error;
+
+  @override
+  void dispose() {
+    _delayCtrl.dispose();
+    _filterCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final text = _delayCtrl.text.trim();
+    final delay = int.tryParse(text.isEmpty ? '0' : text);
+    if (delay == null || delay < 0 || delay > 300) {
+      setState(() => _error = '延迟秒数需为 0–300 的整数');
+      return;
+    }
+    Navigator.pop(context, (delay: delay, filter: _filterCtrl.text.trim()));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Row(children: [
+        Icon(Icons.schedule, size: 22),
+        SizedBox(width: 8),
+        Text('注入时机设置'),
+      ]),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('自动注入延迟（秒）', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+              const SizedBox(height: 4),
+              TextField(
+                controller: _delayCtrl,
+                keyboardType: TextInputType.number,
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+                decoration: InputDecoration(
+                  isDense: true,
+                  border: const OutlineInputBorder(),
+                  hintText: '0',
+                  suffixText: '秒',
+                  errorText: _error,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '检测到新进程后等待指定秒数再自动注入，0 表示立即注入（最大 300 秒）。仅影响自动重挂/启用后的自动注入；“立即注入”和“重启应用”不受延迟影响。',
+                style: TextStyle(fontSize: 11, color: scheme.outline),
+              ),
+              const SizedBox(height: 14),
+              const Text('仅注入指定进程名（可选）', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+              const SizedBox(height: 4),
+              TextField(
+                controller: _filterCtrl,
+                decoration: const InputDecoration(
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                  hintText: '例如 com.foo:push,com.foo:*',
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '多个进程名用英文逗号分隔，支持 * 通配；只有匹配的进程出现时才会注入。留空表示默认按应用包名匹配主进程/子进程。',
+                style: TextStyle(fontSize: 11, color: scheme.outline),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(onPressed: _submit, child: const Text('保存')),
+      ],
+    );
+  }
+}
+
+class _ScriptNameDialog extends StatefulWidget {
+  const _ScriptNameDialog({required this.initial});
+  final String initial;
+
+  @override
+  State<_ScriptNameDialog> createState() => _ScriptNameDialogState();
+}
+
+class _ScriptNameDialogState extends State<_ScriptNameDialog> {
+  late final TextEditingController _ctrl = TextEditingController(text: widget.initial);
+  String? _error;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final name = _ctrl.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = '请输入文件名');
+      return;
+    }
+    Navigator.pop(context, name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('脚本文件名'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        onChanged: (_) {
+          if (_error != null) setState(() => _error = null);
+        },
+        decoration: InputDecoration(hintText: 'my_hook.js', errorText: _error),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(onPressed: _submit, child: const Text('确定')),
+      ],
+    );
   }
 }

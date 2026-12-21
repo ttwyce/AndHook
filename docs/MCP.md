@@ -2,12 +2,12 @@
 
 AndHook embeds a local [Model Context Protocol](https://modelcontextprotocol.io) server inside the Kotlin foreground service. Every UI action talks to the same `HookFacade` as the MCP tools, so anything you can do in the app can be automated from an MCP client.
 
-- **Version:** `0.2.14`
+- **Version:** `0.2.15`
 - **Endpoint:** `http://127.0.0.1:18082/mcp` (default; change port / enable LAN in Settings → MCP)
 - **Transport:** streamable HTTP, JSON-RPC 2.0 over `POST /mcp` (stateless; no SSE stream, no `Mcp-Session-Id` required)
 - **Protocol versions:** `2025-03-26` (preferred), compatible with `2025-06-18` and `2024-11-05` (negotiated from `initialize.params.protocolVersion`)
 - **Auth:** `Authorization: Bearer <48-hex token>`
-- **Tools:** 49
+- **Tools:** 53
 
 ## Enabling & token
 
@@ -25,7 +25,7 @@ In CI/automation, read it from the app's Settings → MCP panel and pass it as `
 | `GET` | `/mcp` | Bearer | `405 Method Not Allowed` — SSE streaming is not supported; use POST. |
 | `DELETE` | `/mcp` | Bearer | `200` stateless session-termination acknowledgement. |
 | `OPTIONS` | `/mcp` | — | `204 No Content` (CORS preflight headers). |
-| `GET` | `/health` | — | `200 {"status":"ok","version":"0.2.14"}` liveness probe. |
+| `GET` | `/health` | — | `200 {"status":"ok","version":"0.2.15"}` liveness probe. |
 
 Every response includes `Connection: close`. Limits and protections:
 
@@ -47,7 +47,7 @@ Bodies may be `Content-Length` or `Transfer-Encoding: chunked`. Request `Content
 | `initialize` | Returns `protocolVersion`, `capabilities` (`tools`, `resources`, `prompts`), `serverInfo {name:"andhook-mcp", version}` and usage `instructions`. Unknown requested versions fall back to `2025-03-26`. |
 | `notifications/initialized` (any `notifications/*`) | No response. |
 | `ping` | `{}` |
-| `tools/list` | `{tools:[{name,title,description,inputSchema}]}` for all 49 tools. |
+| `tools/list` | `{tools:[{name,title,description,inputSchema}]}` for all 53 tools. |
 | `tools/call` | `params: {name, arguments}` → result below. Unknown tool → JSON-RPC `-32602`. |
 | `resources/list`, `resources/templates/list`, `prompts/list` | Empty arrays (declared for client compatibility). |
 | anything else | `-32601 Method not found` |
@@ -81,7 +81,7 @@ Failures are **not** JSON-RPC errors — they are returned as a result with `isE
 
 Common envelope error codes: `INVALID_ARGUMENT` (schema validation: required / type / min / max / enum), `NOT_FOUND`, `CONFIRM_REQUIRED`, `TOO_MANY_AFFECTED`, `APP_NOT_FOUND`, `SU_UNAVAILABLE`, `EMBEDDED_ASSET_MISSING`, `MCP_BIND_FAILED`, `INTERNAL`.
 
-- **Dangerous tools** require `confirm: true`: `script_delete`, `record_clear`, `config_import` with `mode: "replace"`.
+- **Dangerous tools** require `confirm: true`: `script_delete`, `record_clear`, `config_import` with `mode: "replace"`. `script_test_run` loads code temporarily on the live target and unloads it immediately after the observation window; it never persists the script.
 - **Bounded delete**: `record_delete` with ids > 500 or a filter hitting more than `maxAffected` (default 500, max 500) fails with `TOO_MANY_AFFECTED`.
 - **Pagination**: list tools return `items`, `total`, `hasMore` and the appropriate cursor (`nextAfterId` for records, `nextBeforeId` for logs where applicable). Record cursors: `beforeId` = id < N (older, default DESC order); `afterId` = id > N (forward).
 
@@ -118,7 +118,7 @@ curl -s $URL -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
   "params":{"name":"app_set_enabled","arguments":{"pkg":"com.example.app","enabled":true}}}'
 ```
 
-## Tool reference (49)
+## Tool reference (53)
 
 Params are passed as `arguments`. Paths and types below mirror each tool's `inputSchema`; use `tools/list` for the authoritative machine-readable schema.
 
@@ -134,21 +134,22 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 | `embedded_stop` | Stop built-in frida-server | — |
 | `device_info` | Device model, Android version, ABI, root/`su` availability | — |
 
-### B. Apps & injection (9)
+### B. Apps & injection (10)
 
 | Tool | Description | Key arguments |
 |---|---|---|
 | `app_list` | Installed apps with label, version, configured/enabled/injected state, pid | `query?`, `filter?` (`all`/`configured`/`enabled`/`running`) |
 | `app_get` | One app's `AppConfig` + runtime state + fuse + scripts | `pkg` |
-| `app_set_enabled` | Master switch; enabling attaches, disabling detaches & unloads | `pkg`, `enabled` |
+| `app_set_enabled` | Master switch; enabling attaches (or waits `injectDelaySec` when configured), disabling detaches & unloads | `pkg`, `enabled` |
 | `app_set_auto_attach` | Auto re-attach on process start/restart | `pkg`, `enabled` |
+| `app_set_inject_timing` | Per-app injection timing: auto-attach delay seconds (0–300) and optional process-name filter (comma-separated, `*` wildcard; empty = default package match) | `pkg`, `delaySec?`, `processFilter?` |
 | `app_attach` | Attach to the target process now | `pkg` |
 | `app_detach` | Detach all sessions of the package | `pkg` |
 | `app_relaunch` | force-stop then relaunch (prefers root shell) | `pkg` |
 | `app_clear_fuse` | Clear fuse state and retry injection | `pkg` |
 | `app_pid` | Main + child PIDs of the package | `pkg` |
 
-### C. Scripts (7)
+### C. Scripts (10)
 
 | Tool | Description | Key arguments |
 |---|---|---|
@@ -158,6 +159,9 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 | `script_delete` | Delete a script — **requires `confirm: true`** | `pkg`, `name`, `confirm` |
 | `script_set_enabled` | Enable (load) / disable (unload) without restarting target | `pkg`, `name`, `enabled` |
 | `script_reload` | Reload all scripts or one script | `pkg`, `name?` |
+| `script_check` | Static JS pre-flight check (brackets, strings/templates/comments/regex, line/column) | `code` |
+| `script_test_run` | One-shot trial run on live target sessions without saving; captures logs/errors, requires no manual save | `pkg`, `code`, `name?`, `holdMs?` |
+| `script_status` | Per-script runtime state: status, loaded PIDs, last error, log/record counters, last log | `pkg`, `name?` |
 | `script_templates` | Built-in templates (empty / Java / Native / SSL pinning) | — |
 
 ### D. Hooks (7)

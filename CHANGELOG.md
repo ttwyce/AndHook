@@ -2,6 +2,21 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.15] — 2026-12-21
+
+### Added
+
+- **Script syntax pre-check & one-tap trial run**:
+  - New dependency-free `JsSyntaxCheck` scanner catches unbalanced `{}`/`()`/`[]`, unterminated strings/templates/block comments/regex literals and reports 1-based line & column (handles escapes, nested `${...}`, regex vs division). Editor has a **语法预检** button; saving runs the check and asks for confirmation before saving broken code (override still possible).
+  - Editor **一键试跑** (`scriptTestRun` / MCP `script_test_run`) temporarily loads the current unsaved code (with prelude when enabled) into the live target session(s), attaches first when needed, captures console/send/records/runtime errors for ~700 ms without persisting anything to logs/records, then destroys the temporary script and shows success/failure + captured output in a dialog.
+- **Per-script runtime status & log filtering**:
+  - Runtime tracks each script's loaded PIDs, status (`idle` / `loaded` / `error` / `failed`), last load/error time, last error text, last log line/level, log & record counters, and last record time. `script_status` API + MCP `script_status` tool; `listScripts` / `scriptGet` include the fields.
+  - App detail **脚本** tab shows a colored status pill (运行中 / 未加载 / 已停用 / 异常), loaded PID, last error or latest log line, and counters; script menu adds **查看日志** which jumps to the Logs tab pre-filtered to that script. Editor shows a live status card with refresh. **日志** tab adds script chips + level chips (错误 / 警告 / 信息) with reset; **记录** tab adds script filter chips and shows the owning script.
+- **Injection timing per app**:
+  - `AppConfig` gains `injectDelaySec` (0–300 s, default 0) and `processFilter` (comma-separated process names, `*` wildcard, default empty = existing package/UID matching). App detail header has **注入时机** dialog + chips; backend `appSetInjectTiming` + MCP `app_set_inject_timing`.
+  - The watcher matches filtered process names directly (including renamed processes like `抖音` or subprocesses like `com.foo:push`), starts a per-PID delay countdown for new processes (new PIDs do not postpone already-mature PIDs; only ready PIDs are attached), logs waiting states, and schedules delayed attach for an explicitly enabled app even when autoAttach is off. Manual **立即注入** and **重启应用** remain immediate.
+- Bumped version to `0.2.15` (`pubspec.yaml` 0.2.15+17) and MCP tool count to 53. Added Kotlin tests (132 total) and Flutter tests (26 total, including editor pre-check/test-run and app-detail status/filter/inject-timing widget tests).
+
 ## [0.2.14] — 2026-12-21
 
 ### Added
@@ -150,6 +165,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.15]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.15
 [0.2.14]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.14
 [0.2.13]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.13
 [0.2.12]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.12

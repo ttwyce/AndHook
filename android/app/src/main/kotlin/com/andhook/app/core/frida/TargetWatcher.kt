@@ -1,6 +1,7 @@
 package com.andhook.app.core.frida
 
 import com.andhook.app.core.CoreException
+import com.andhook.app.core.model.InjectTimingRules
 import com.andhook.app.core.model.Settings
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -65,6 +66,52 @@ object ProcessMatch {
         }
         return main.sorted() + sub.sorted()
     }
+
+    /** Glob match for process names: `*` matches any sequence (e.g. `com.foo:*`, `*:push`). */
+    fun globMatch(pattern: String, name: String): Boolean {
+        if (pattern == "*") return true
+        if (pattern.indexOf('*') < 0) return pattern == name
+        val regex = Regex("^" + pattern.split('*').joinToString(".*") { Regex.escape(it) } + "$")
+        return regex.matches(name)
+    }
+
+    /** PIDs whose process name matches any comma-separated pattern in [filter]. */
+    fun matchFilter(procs: List<RuntimeManager.ProcEntry>, filter: String): List<Int> {
+        val patterns = InjectTimingRules.filterTokens(filter)
+        if (patterns.isEmpty()) return emptyList()
+        return procs.asSequence()
+            .filter { p -> patterns.any { globMatch(it, p.name) } }
+            .map { it.pid }
+            .distinct()
+            .sorted()
+            .toList()
+    }
+
+    /**
+     * Resolves target PIDs for [pkg]: an explicit [processFilter] overrides the default
+     * package/UID matching (and may target subprocesses or renamed processes directly).
+     */
+    fun resolvePids(
+        procs: List<RuntimeManager.ProcEntry>,
+        pkg: String,
+        includeSub: Boolean,
+        appUid: Int = -1,
+        label: String = "",
+        processFilter: String = "",
+    ): List<Int> {
+        if (InjectTimingRules.filterTokens(processFilter).isNotEmpty()) {
+            return matchFilter(procs, processFilter)
+        }
+        return matchEntries(procs, pkg, includeSub, appUid, label)
+    }
+}
+
+/** Pure delay gate used by the watcher (seconds between first seeing a PID and attaching). */
+object InjectDelayGate {
+    fun shouldWait(firstSeenAt: Long, now: Long, delaySec: Int): Boolean {
+        val d = InjectTimingRules.normalizeDelay(delaySec)
+        return d > 0 && firstSeenAt > 0L && now >= firstSeenAt && now - firstSeenAt < d * 1000L
+    }
 }
 
 /**
@@ -87,6 +134,13 @@ class TargetWatcher(
     private val tickQueued = AtomicBoolean(false)
     private val lastPids = HashMap<String, List<Int>>()
     private val frozenNotice = HashMap<String, String>()
+    /** pkg -> pid -> first time this pid became a candidate for delayed auto-attach. */
+    private val pidSeenAt = HashMap<String, HashMap<Int, Long>>()
+    private val delayConfigKey = HashMap<String, String>()
+    private val delayWaitLogged = HashSet<String>()
+    private val filterWaitLogged = HashSet<String>()
+    /** Explicitly enabled apps waiting on a one-shot delayed attach (works even if autoAttach is off). */
+    private val delayedAttach = HashMap<String, Long>()
 
     @Volatile
     private var started = false
@@ -100,6 +154,22 @@ class TargetWatcher(
     fun stop() {
         started = false
         scheduler.shutdownNow()
+    }
+
+    /** Drops any pending one-shot delayed attach (e.g. after the app's timing config changes). */
+    fun cancelDelayedAttach(pkg: String) {
+        runCatching { post { delayedAttach.remove(pkg) } }
+    }
+
+    /** Schedules a one-shot delayed attach on the watcher worker (used when enabling an app with delay > 0). */
+    fun requestDelayedAttach(pkg: String, delaySec: Int) {
+        val delay = InjectTimingRules.normalizeDelay(delaySec)
+        post {
+            if (delay > 0) {
+                delayedAttach[pkg] = System.currentTimeMillis() + delay * 1000L
+                infoLog("delayed attach scheduled for $pkg in ${delay}s")
+            }
+        }
     }
 
     private fun scheduleTick() {
@@ -126,6 +196,24 @@ class TargetWatcher(
         if (procs.isEmpty()) return
         val alivePids = procs.map { it.pid }.toSet()
 
+        if (delayedAttach.isNotEmpty()) {
+            val nowMs = System.currentTimeMillis()
+            val due = delayedAttach.filterValues { it <= nowMs }.keys.toList()
+            for (pkg in due) {
+                delayedAttach.remove(pkg)
+                if (runtime.enabledAppConfigs().none { it.pkg == pkg }) {
+                    infoLog("delayed attach $pkg skipped: app is no longer enabled")
+                    continue
+                }
+                infoLog("delayed attach $pkg started [enabled]")
+                try {
+                    runtime.attach(pkg, "enabled")
+                } catch (t: Throwable) {
+                    infoLog("delayed attach $pkg failed: ${t.message}")
+                }
+            }
+        }
+
         // prune sessions whose process vanished without a detach event
         for (cfg in apps) {
             val rt = runtime.getRuntime(cfg.pkg) ?: continue
@@ -139,7 +227,8 @@ class TargetWatcher(
             val pkg = cfg.pkg
             if (!cfg.autoAttach) continue
             val includeSub = settings.autoAttachSubprocess && cfg.autoAttachSubprocess
-            val pids = ProcessMatch.matchEntries(procs, pkg, includeSub, runtime.appUid(pkg), cfg.appName)
+            val filter = cfg.processFilter
+            val pids = ProcessMatch.resolvePids(procs, pkg, includeSub, runtime.appUid(pkg), cfg.appName, filter)
             val previous = lastPids[pkg]
             if (pids != previous) {
                 lastPids[pkg] = pids
@@ -151,18 +240,61 @@ class TargetWatcher(
                     // A new process instance deserves an immediate try even if the previous
                     // one failed to attach (e.g. it was frozen while starting).
                     runtime.resetBackoff(pkg)
+                    filterWaitLogged.remove("$pkg|$filter")
                 } else if (!previous.isNullOrEmpty()) {
                     infoLog("watcher: $pkg process gone")
                 }
             }
-            if (pids.isEmpty()) continue
+            if (pids.isEmpty()) {
+                pidSeenAt.remove(pkg)
+                delayConfigKey.remove(pkg)
+                delayWaitLogged.removeAll { it.startsWith("$pkg|") }
+                if (InjectTimingRules.filterTokens(filter).isNotEmpty()) {
+                    val key = "$pkg|$filter"
+                    if (filterWaitLogged.add(key)) {
+                        infoLog("watcher: $pkg 等待匹配进程名出现（过滤：$filter）")
+                    }
+                }
+                continue
+            }
+            filterWaitLogged.remove("$pkg|$filter")
             if (fuse.isFused(pkg)) continue
             val attached = runtime.sessionPids(pkg)
             val missing = pids.filter { it !in attached }
             if (missing.isEmpty()) continue
-            if (System.currentTimeMillis() < runtime.backoffState(pkg).nextAttemptAt) continue
-            val key = missing.sorted().joinToString(",")
-            if (missing.all { runtime.isFrozen(it) }) {
+            val now = System.currentTimeMillis()
+            val delaySec = InjectTimingRules.normalizeDelay(cfg.injectDelaySec)
+            val cfgKey = "$delaySec|$filter"
+            if (delayConfigKey[pkg] != cfgKey) {
+                delayConfigKey[pkg] = cfgKey
+                pidSeenAt.remove(pkg)
+                delayWaitLogged.removeAll { it.startsWith("$pkg|") }
+            }
+            val ready: List<Int>
+            if (delaySec > 0) {
+                val seen = pidSeenAt.getOrPut(pkg) { HashMap() }
+                // Keep timers only for processes that still exist; every new PID starts
+                // its own countdown, so newly spawned subprocesses cannot keep postponing
+                // already-mature PIDs.
+                seen.keys.retainAll(pids.toSet())
+                for (pid in missing) seen.putIfAbsent(pid, now)
+                ready = missing.filter { !InjectDelayGate.shouldWait(seen[it] ?: now, now, delaySec) }
+                val waiting = missing.filter { it !in ready }
+                for (pid in waiting) {
+                    if (delayWaitLogged.add("$pkg|$pid")) {
+                        infoLog("watcher: $pkg 命中进程 pid=$pid，延迟 ${delaySec}s 后自动注入")
+                    }
+                }
+                if (ready.isEmpty()) continue
+            } else {
+                ready = missing
+                pidSeenAt.remove(pkg)
+                delayWaitLogged.removeAll { it.startsWith("$pkg|") }
+            }
+            if (now < runtime.backoffState(pkg).nextAttemptAt) continue
+            val key = ready.sorted().joinToString(",")
+            for (pid in ready) delayWaitLogged.remove("$pkg|$pid")
+            if (ready.all { runtime.isFrozen(it) }) {
                 if (frozenNotice[pkg] != key) {
                     frozenNotice[pkg] = key
                     log("auto-attach $pkg: 目标进程看似冻结/暂停 (pid=$key)，仍尝试注入")
@@ -172,7 +304,7 @@ class TargetWatcher(
             }
             infoLog("auto-attach $pkg started (pid=$key) [watcher]")
             try {
-                runtime.attach(pkg, "watcher")
+                runtime.attach(pkg, "watcher", onlyPids = ready.toSet())
             } catch (t: Throwable) {
                 if (t is CoreException && t.code == "APP_FROZEN") {
                     if (frozenNotice[pkg] != key) {
