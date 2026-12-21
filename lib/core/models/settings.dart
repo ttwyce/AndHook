@@ -55,7 +55,7 @@ class Settings {
         port: 8848,
         embeddedPort: 27042,
         autostart: false,
-        autoAttach: false,
+        autoAttach: true,
         autoRelaunch: false,
         autoAttachSubprocess: false,
         prelude: true,

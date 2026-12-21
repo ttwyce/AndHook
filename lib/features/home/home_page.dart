@@ -134,6 +134,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   Widget build(BuildContext context) {
     final s = ref.watch(stringsProvider);
     final status = ref.watch(statusProvider).value;
+    final settings = ref.watch(settingsProvider).value;
     final filtered = _filtered;
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
@@ -202,7 +203,7 @@ class _HomePageState extends ConsumerState<HomePage> {
               ],
             ),
           ),
-          Expanded(child: _body(context, s, filtered)),
+          Expanded(child: _body(context, s, filtered, status, settings)),
         ],
       ),
     );
@@ -280,7 +281,23 @@ class _HomePageState extends ConsumerState<HomePage> {
     );
   }
 
-  Widget _body(BuildContext context, S s, List<InstalledApp> filtered) {
+  String _waitingLabel(S s, InstalledApp a, EngineStatus? status, Settings? settings) {
+    if (status != null && status.injectMode == 'embedded' && !status.root.active) {
+      return s.t('Root 未激活', 'Root inactive');
+    }
+    if (status != null && !status.server.connected) {
+      return s.t('注入源未连接', 'Source offline');
+    }
+    if (settings != null && !settings.autoAttach) {
+      return s.t('自动重挂已关闭', 'Auto-attach off');
+    }
+    if (!a.autoAttach) {
+      return s.t('应用自动重挂已关闭', 'App auto-attach off');
+    }
+    return s.t('等待进程', 'Waiting');
+  }
+
+  Widget _body(BuildContext context, S s, List<InstalledApp> filtered, EngineStatus? status, Settings? settings) {
     if (_loading) return Center(child: Text(s.loading));
     if (_error != null) {
       return EmptyState(icon: Icons.error_outline, title: s.failed, subtitle: _error!);
@@ -321,7 +338,13 @@ class _HomePageState extends ConsumerState<HomePage> {
                   if (a.injected) Pill(label: '${s.injected}${a.pid > 0 ? ' pid ${a.pid}' : ''}', color: Colors.green, icon: Icons.bolt),
                   if (a.injected && a.scriptCount > 0) Pill(label: '${a.scriptCount} scripts', color: scheme.primary),
                   if (a.fuse) const Pill(label: '已熔断', color: Colors.red, icon: Icons.warning_amber),
-                  if (a.enabled && !a.injected) Pill(label: s.t('等待进程', 'Waiting'), color: Colors.orange),
+                  if (a.enabled && !a.injected)
+                    Pill(
+                      label: _waitingLabel(s, a, status, settings),
+                      color: _waitingLabel(s, a, status, settings) == s.t('等待进程', 'Waiting')
+                          ? Colors.orange
+                          : Colors.redAccent,
+                    ),
                 ]),
               ],
             ),

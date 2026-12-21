@@ -10,7 +10,7 @@ void main() {
       expect(s.port, 8848);
       expect(s.embeddedPort, 27042);
       expect(s.autostart, isFalse);
-      expect(s.autoAttach, isFalse);
+      expect(s.autoAttach, isTrue);
       expect(s.autoRelaunch, isFalse);
       expect(s.autoAttachSubprocess, isFalse);
       expect(s.prelude, isTrue);

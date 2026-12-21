@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.6] — 2026-12-21
+
+### Fixed
+
+- **Enabled apps stuck on “等待进程” after restart**: v0.2.5 turned `autoAttach` off by default, so `TargetWatcher` skipped every enabled app even after the target restarted. `autoAttach` now defaults to **on** again (it only acts on apps the user explicitly enabled), and configs migrated by v0.2.5 (`defaultsRev = 2`) are migrated once more (`defaultsRev = 3`) to restore it without touching other choices.
+- Enabling an app now opts in to auto-attach (if globally off it is turned on), and attempts an immediate attach when the injection source is connected and the target is already running; `TargetWatcher` still handles later restarts.
+- Home “等待进程” pill now shows the real blocking reason instead of waiting forever: `Root 未激活` (embedded mode), `注入源未连接`, `自动重挂已关闭`, `应用自动重挂已关闭`, or `等待进程`.
+- Added a Kotlin migration test (`SettingsDefaultsTest`, 104 Kotlin tests total).
+- Bumped app/MCP version strings to `0.2.6` (`pubspec.yaml` 0.2.6+8).
+
 ## [0.2.5] — 2026-12-21
 
 ### Added
@@ -67,6 +77,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.6]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.6
 [0.2.5]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.5
 [0.2.4]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.4
 [0.2.3]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.3

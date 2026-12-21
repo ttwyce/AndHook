@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.5** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.6** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -28,9 +28,9 @@ Version **v0.2.5** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP refe
 - **Records** — SQLite ring buffer (per-package cap + global cap), filters (type / keyword / package / marked), cursor paging, detail sheet, JSON/JSONL export, clear.
 - **DEX browser & Smali** — pure-Kotlin `classes*.dex` parser (classes / methods / fields, paging), smali text parser, one-tap "create hook" from a class/method.
 - **Network capture** — built-in OkHttp / HttpURLConnection / URL hook generator, body chunked read (256 KB cap, 500 entries), MCP `net_*` tools.
-- **Settings** — injection source, frida-server host/port, embedded server (start/stop), MCP port/LAN/token/start/stop/rotate, diagnostics, config export/import (merge | replace), device info. Optional features (boot start, auto-attach, MCP server, record helpers, extension switches) are **off by default**; existing installs are migrated once.
+- **Settings** — injection source, frida-server host/port, embedded server (start/stop), MCP port/LAN/token/start/stop/rotate, diagnostics, config export/import (merge | replace), device info. Optional features (boot start, MCP server, record helpers, extension switches) are **off by default**; **auto-attach is on by default but only acts on apps you explicitly enable** (and can be turned off globally). Existing installs are migrated once.
 - **Branding** — custom AndHook launcher icon across all densities.
-- **Defaults** — no auto-start / auto-attach / MCP / recording helpers / extension switches unless explicitly enabled.
+- **Defaults** — no auto-start / MCP / recording helpers / extension switches unless explicitly enabled; auto-attach only targets explicitly enabled apps.
 
 ## Architecture
 

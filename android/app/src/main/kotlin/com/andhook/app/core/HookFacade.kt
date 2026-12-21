@@ -223,9 +223,20 @@ class HookFacade(private val context: Context) {
         // ---- apps (M2) --------------------------------------------------
         "appList" -> mapOf("apps" to appListMaps(a.bool("includeSystem", false), a.int("limit", 500)))
         "appGet" -> appGet(a.str("pkg"))
-        "appSetEnabled", "setAppEnabled" -> runtime.setAppEnabled(
-            a.str("pkg"), a.bool("enabled", false), appRepo.labelOf(a.str("pkg")),
-        )
+        "appSetEnabled", "setAppEnabled" -> {
+            val pkg = a.str("pkg")
+            val enabled = a.bool("enabled", false)
+            if (enabled && !settings.autoAttach) {
+                // Enabling an app explicitly is an opt-in for target auto-attach.
+                applySettings(JSONObject().put("autoAttach", true))
+            }
+            val result = runtime.setAppEnabled(pkg, enabled, appRepo.labelOf(pkg))
+            if (enabled && serverManager.serverInfo.connected) {
+                runCatching { runtime.attach(pkg, "enabled") }
+            }
+            emitStatus()
+            result
+        }
         "appSetAutoAttach" -> runtime.setAppAutoAttach(
             a.str("pkg"), a.bool("autoAttach", true),
             if (a.has("autoAttachSubprocess")) a.bool("autoAttachSubprocess") else null,

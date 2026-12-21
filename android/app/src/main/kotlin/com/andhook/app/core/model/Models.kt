@@ -75,7 +75,7 @@ data class Settings(
     var port: Int = 8848,
     var embeddedPort: Int = 27042,
     var autostart: Boolean = false,
-    var autoAttach: Boolean = false,
+    var autoAttach: Boolean = true,
     var autoRelaunch: Boolean = false,
     var autoAttachSubprocess: Boolean = false,
     var prelude: Boolean = true,
