@@ -77,23 +77,16 @@ class SuManager(private val logger: (String) -> Unit = {}) {
 
     /**
      * Detects whether root is activated: checks for a su binary, then asks it for `id`.
-     * A successful grant is cached; failures/timeouts are cached for [FAIL_CACHE_MS] to avoid
-     * re-prompting the root manager on every status refresh. Pass [force] to re-check.
+     * The result (active or not) is cached so status refreshes never spam the root manager
+     * with repeated prompts. Callers must pass [force] (e.g. the UI "re-check root" action)
+     * to run detection again.
      */
     fun rootStatus(force: Boolean = false): RootStatus {
         val cached = cachedRoot
-        if (!force && cached != null &&
-            (cached.active || System.currentTimeMillis() - cached.checkedAt < FAIL_CACHE_MS)
-        ) {
-            return cached
-        }
+        if (!force && cached != null) return cached
         synchronized(rootLock) {
             val again = cachedRoot
-            if (!force && again != null &&
-                (again.active || System.currentTimeMillis() - again.checkedAt < FAIL_CACHE_MS)
-            ) {
-                return again
-            }
+            if (!force && again != null) return again
             val status = detectRoot()
             cachedRoot = status
             return status
@@ -144,7 +137,6 @@ class SuManager(private val logger: (String) -> Unit = {}) {
     }
 
     companion object {
-        private const val FAIL_CACHE_MS = 15_000L
         private const val ROOT_CHECK_TIMEOUT_SEC = 6L
 
         fun hasRootUid(output: String): Boolean = Regex("\\buid=0(?![0-9])").containsMatchIn(output)
