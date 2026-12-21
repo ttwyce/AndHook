@@ -122,12 +122,17 @@ class _HomePageState extends ConsumerState<HomePage> {
 
   List<InstalledApp> get _filtered {
     final q = _searchCtrl.text.trim().toLowerCase();
-    return _apps.where((a) {
+    final matches = _apps.where((a) {
       if (_onlyConfigured && !a.configured && !a.enabled) return false;
       if (!_showSystem && a.system && !a.configured && !a.enabled) return false;
       if (q.isEmpty) return true;
       return a.label.toLowerCase().contains(q) || a.pkg.toLowerCase().contains(q);
     }).toList();
+    // Enabled apps stay on top; keep the backend order within each group.
+    return [
+      ...matches.where((a) => a.enabled),
+      ...matches.where((a) => !a.enabled),
+    ];
   }
 
   @override

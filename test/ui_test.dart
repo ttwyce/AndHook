@@ -12,6 +12,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _FakeBridge implements CoreBridge {
+  _FakeBridge({this.reverseApps = false});
+  final bool reverseApps;
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final calls = <String>[];
 
@@ -38,36 +40,35 @@ class _FakeBridge implements CoreBridge {
           'serviceRunning': true,
         };
       case 'appList':
-        return {
-          'apps': [
-            {
-              'pkg': 'com.demo.one',
-              'label': 'Demo One',
-              'system': false,
-              'versionName': '1.0.0',
-              'configured': true,
-              'enabled': true,
-              'autoAttach': true,
-              'injected': true,
-              'pid': 4321,
-              'scriptCount': 2,
-              'fuse': false,
-            },
-            {
-              'pkg': 'com.other.two',
-              'label': 'Other Two',
-              'system': false,
-              'versionName': '2.0',
-              'configured': false,
-              'enabled': false,
-              'autoAttach': true,
-              'injected': false,
-              'pid': 0,
-              'scriptCount': 0,
-              'fuse': true,
-            },
-          ]
-        };
+        final apps = [
+          {
+            'pkg': 'com.demo.one',
+            'label': 'Demo One',
+            'system': false,
+            'versionName': '1.0.0',
+            'configured': true,
+            'enabled': true,
+            'autoAttach': true,
+            'injected': true,
+            'pid': 4321,
+            'scriptCount': 2,
+            'fuse': false,
+          },
+          {
+            'pkg': 'com.other.two',
+            'label': 'Other Two',
+            'system': false,
+            'versionName': '2.0',
+            'configured': false,
+            'enabled': false,
+            'autoAttach': true,
+            'injected': false,
+            'pid': 0,
+            'scriptCount': 0,
+            'fuse': true,
+          },
+        ];
+        return {'apps': reverseApps ? apps.reversed.toList() : apps};
       case 'appSetEnabled':
         return {'ok': true};
       case 'getEngineLogs':
@@ -160,6 +161,21 @@ void main() {
   test('PlatformCoreBridge shares one event stream across subscribers', () {
     final bridge = PlatformCoreBridge();
     expect(identical(bridge.events, bridge.events), isTrue);
+  });
+
+  testWidgets('HomePage puts enabled apps above disabled apps', (tester) async {
+    final bridge = _FakeBridge(reverseApps: true);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const HomePage(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final enabledY = tester.getTopLeft(find.text('Demo One')).dy;
+    final disabledY = tester.getTopLeft(find.text('Other Two')).dy;
+    expect(enabledY, lessThan(disabledY));
   });
 
   testWidgets('LogsPage shows engine logs and exports diagnostics in one tap', (tester) async {

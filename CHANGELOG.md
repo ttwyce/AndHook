@@ -2,6 +2,13 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.9] — 2026-12-21
+
+### Changed
+
+- **Enabled apps stay on top**: the home list now sorts enabled apps above disabled apps after filtering/searching, preserving the original order inside each group.
+- Bumped app/MCP version strings to `0.2.9` (`pubspec.yaml` 0.2.9+11). Added a Flutter widget test for the ordering (20 Flutter tests total).
+
 ## [0.2.8] — 2026-12-21
 
 ### Added
@@ -96,6 +103,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.9]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.9
 [0.2.8]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.8
 [0.2.7]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.7
 [0.2.6]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.6
