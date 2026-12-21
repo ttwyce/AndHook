@@ -60,6 +60,12 @@
             </intent-filter>
         </receiver>
 
+        <provider
+            android:name=".core.LogShareProvider"
+            android:authorities="${applicationId}.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

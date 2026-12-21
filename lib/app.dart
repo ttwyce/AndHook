@@ -7,6 +7,7 @@ import 'core/theme.dart';
 import 'features/app_detail/app_detail_page.dart';
 import 'features/dex/dex_browser_page.dart';
 import 'features/hook_edit/hook_edit_page.dart';
+import 'features/logs/logs_page.dart';
 import 'features/script_edit/script_edit_page.dart';
 import 'features/shell/home_shell.dart';
 import 'features/smali/smali_page.dart';
@@ -48,6 +49,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (c, s) => DexBrowserPage(initialPkg: s.uri.queryParameters['pkg'] ?? ''),
       ),
       GoRoute(path: '/smali', builder: (c, s) => const SmaliPage()),
+      GoRoute(path: '/logs', builder: (c, s) => const LogsPage()),
     ],
   );
 });

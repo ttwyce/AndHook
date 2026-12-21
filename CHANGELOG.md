@@ -2,6 +2,18 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.8] — 2026-12-21
+
+### Added
+
+- **In-app logs + one-tap diagnostics export**: new **软件内日志** page (home AppBar bug-report icon and Settings → 工具与数据 → 软件内日志) listing engine logs with refresh. The **一键导出并分享** button writes a plain-text diagnostic bundle to the app cache and opens the Android share sheet via a read-only `ContentProvider` (`LogShareProvider`). The bundle contains device/app version, Root and injection status, `server` / `frida_version` / `conflicts` diagnostics, app configs with process matching, recent process list, engine logs (`engine-*.log`), recent script logs and recent ERROR records. MCP tokens and Bearer values are redacted.
+
+### Fixed
+
+- **Home stuck on “等待进程” even when the target is running**: `PlatformCoreBridge.events` recreated `EventChannel.receiveBroadcastStream()` for every subscriber. Each subscription overwrote the same channel's message handler, so only the last subscriber received events, and when HomePage's subscription was replaced it never reloaded `appList` after attach. Opening a detail page and leaving could clear the handler entirely. All subscribers now share one broadcast stream with a single native listen/cancel lifecycle.
+- **Attach failures were invisible**: `RuntimeManager.attach()` now emits a status update on freeze/fuse/attach failure, preserves the real fuse reason in `lastError`, the home page also refreshes on `fuse` events and `InstalledApp` parses/displays `lastError` as **注入失败** with the error detail. `TargetWatcher` errors remain in the engine log, now exportable from the app.
+- Bumped app/MCP version strings to `0.2.8` (`pubspec.yaml` 0.2.8+10).
+
 ## [0.2.7] — 2026-12-21
 
 ### Fixed
@@ -84,6 +96,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.8]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.8
 [0.2.7]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.7
 [0.2.6]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.6
 [0.2.5]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.5

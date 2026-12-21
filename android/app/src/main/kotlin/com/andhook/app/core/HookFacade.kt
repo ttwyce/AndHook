@@ -1,6 +1,9 @@
 package com.andhook.app.core
 
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import com.andhook.app.core.frida.AppRepository
 import com.andhook.app.core.frida.FridaEngine
 import com.andhook.app.core.frida.FridaCompat
@@ -26,6 +29,9 @@ import com.andhook.app.core.model.AppConfig
 import com.andhook.app.core.model.Settings
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -366,6 +372,7 @@ class HookFacade(private val context: Context) {
         "configExport" -> configExport(a)
         "configImport" -> configImport(a)
         "diagRun" -> diagRun(a.str("check", "server"))
+        "diagnosticsExport" -> diagnosticsExport()
         "deviceInfo" -> deviceInfo()
         "mcpInfo" -> mcpStatusMap()
 
@@ -1119,6 +1126,111 @@ class HookFacade(private val context: Context) {
         }
         val ok = items.all { it["ok"] == true }
         return mapOf("ok" to ok, "check" to check, "items" to items, "time" to System.currentTimeMillis())
+    }
+
+    /** Builds a redacted diagnostics bundle, writes it to cache and opens the Android share sheet. */
+    private fun diagnosticsExport(): Map<String, Any?> {
+        val now = System.currentTimeMillis()
+        val procs = runCatching { runtime.listProcesses() }.getOrElse { emptyList() }
+        val pairs = procs.map { it.pid to it.name }
+        val configs = configStore.listAppConfigs()
+        val apps = configs.map { cfg ->
+            val includeSub = settings.autoAttachSubprocess && cfg.autoAttachSubprocess
+            val pids = ProcessMatch.match(pairs, cfg.pkg, includeSub)
+            mapOf(
+                "pkg" to cfg.pkg,
+                "appName" to cfg.appName,
+                "enabled" to cfg.enabled,
+                "autoAttach" to cfg.autoAttach,
+                "autoAttachSubprocess" to cfg.autoAttachSubprocess,
+                "processMatchIncludeSub" to includeSub,
+                "matchedPids" to pids,
+                "matchedProcesses" to procs.filter { it.pid in pids }.map { mapOf("pid" to it.pid, "name" to it.name) },
+                "runtime" to runtime.runtimeMap(cfg.pkg),
+            )
+        }
+        val processMatch = apps.map { app ->
+            mapOf(
+                "pkg" to app["pkg"],
+                "enabled" to app["enabled"],
+                "autoAttach" to app["autoAttach"],
+                "matchedPids" to app["matchedPids"],
+                "matchedProcesses" to app["matchedProcesses"],
+            )
+        }
+        val processList = procs.takeLast(400).map { mapOf("pid" to it.pid, "name" to it.name) }
+        val diagnostics = linkedMapOf<String, Any?>(
+            "server" to runCatching { diagRun("server") }.getOrElse { mapOf("error" to (it.message ?: it.toString())) },
+            "frida_version" to runCatching { diagRun("frida_version") }.getOrElse { mapOf("error" to (it.message ?: it.toString())) },
+            "conflicts" to runCatching { diagRun("conflicts") }.getOrElse { mapOf("error" to (it.message ?: it.toString())) },
+        )
+        val device = runCatching { deviceInfo() }.getOrElse { mapOf("error" to (it.message ?: it.toString())) }
+        val status = runCatching { statusMap() }.getOrElse { mapOf("error" to (it.message ?: it.toString())) }
+        val appVersion = runCatching {
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName ?: ""
+        }.getOrDefault("")
+        val scriptLogs = runCatching { recordSink.queryLogs(limit = 200) }.getOrDefault(emptyList())
+        val errorRecords = runCatching {
+            recordSink.list(RecordQuery(type = "ERROR", limit = 100)).map { it.toMap() }
+        }.getOrDefault(emptyList())
+        val report = DiagnosticsExporter.buildReport(
+            generatedAt = now,
+            appVersion = appVersion,
+            device = device,
+            status = status,
+            settings = DiagnosticsExporter.sanitizedSettings(settings),
+            diagnostics = diagnostics,
+            apps = apps,
+            processMatch = processMatch,
+            processes = processList,
+            engineLog = runCatching { engineLog.exportText(1500) }.getOrDefault(""),
+            scriptLogs = scriptLogs,
+            errors = errorRecords,
+        )
+        val dir = File(appContext.cacheDir, "diagnostics").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(now))
+        val file = File(dir, "andhook-diagnostics-$stamp.txt")
+        file.writeText(report)
+        pruneDiagnosticFiles(dir)
+        val shareError = StringBuilder()
+        val shared = runCatching { shareLogFile(file) }.getOrElse {
+            shareError.append(it.message ?: it.toString())
+            false
+        }
+        engineLog.info("diagnostics exported: ${file.name} (${file.length()} bytes, shared=$shared)")
+        return mapOf(
+            "ok" to true,
+            "file" to file.absolutePath,
+            "name" to file.name,
+            "bytes" to file.length(),
+            "lines" to report.count { it == '\n' } + 1,
+            "shared" to shared,
+            "shareError" to shareError.toString(),
+            "content" to report,
+        )
+    }
+
+    private fun pruneDiagnosticFiles(dir: File) {
+        val files = dir.listFiles { f -> f.isFile && f.name.startsWith("andhook-diagnostics-") } ?: return
+        files.sortedByDescending { it.lastModified() }.drop(8).forEach { runCatching { it.delete() } }
+    }
+
+    private fun shareLogFile(file: File): Boolean {
+        val uri = Uri.parse("content://${appContext.packageName}.logs/${Uri.encode(file.name)}")
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "AndHook 诊断日志")
+            putExtra(Intent.EXTRA_TEXT, "AndHook 诊断日志 ${file.name}")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(appContext.contentResolver, "AndHook diagnostics", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "分享 AndHook 日志").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        appContext.startActivity(chooser)
+        return true
     }
 
     private fun deviceInfo(): Map<String, Any?> {

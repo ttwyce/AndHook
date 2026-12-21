@@ -141,6 +141,10 @@ class _HomePageState extends ConsumerState<HomePage> {
       appBar: AppBar(
         title: const Text('AndHook'),
         actions: [
+          IconButton(
+              icon: const Icon(Icons.bug_report_outlined),
+              tooltip: s.t('软件内日志', 'App logs'),
+              onPressed: () => context.push('/logs')),
           IconButton(icon: const Icon(Icons.refresh), tooltip: s.refresh, onPressed: _load),
           PopupMenuButton<String>(
             onSelected: (v) {
