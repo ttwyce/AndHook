@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.22] — 2026-12-21
+
+- **修复脱壳命中壳的幽灵进程 / 目标被 Android 16 cgroup freezer 冻结（Issue #1，中国移动 · 梆梆企业版）**:
+  - **主进程判定不再被幽灵进程抢占**：`ProcessMatch.matchEntries` 按 `ppid` 是否指向 `zygote`/`zygote64`、线程数、PID 排序主进程候选；`listProcesses` 从 `/proc/<pid>/status` 读取 `Uid/PPid/Threads`。`attach` 只允许首选（真实主）PID 写入 `mainPid`；脱壳时按 `mainPid`、ART 特征（父进程为 zygote）、线程数重排会话，若首选会话无 Java VM 会自动换下一个会话重试，不再盲信 `rt.primary`。
+  - **Android 16 cgroup freezer 检测与自动解冻**：新增 `RootCommands.readCgroupFreeze` / `unfreezePid`（root 读取并写 `cgroup.freeze=0`，含白名单校验），`RuntimeManager` 通过 `/proc/<pid>/cgroup` 解析 `/sys/fs/cgroup/.../cgroup.freeze`，读不到时回退 root glob；`isFrozen` 同时检查传统 `T/t` 状态与 cgroup freezer；attach 前与脱壳前检测到冻结会先自动解冻，解冻失败则按 `APP_FROZEN` 明确提示并走冻结快速重试（不再卡 5 秒超时）；脱壳运行期间还会每 1.5 秒通过 root 周期性清除 `cgroup.freeze`，避免处于缓存状态的进程在长时间扫描中被系统再次冻结。
+  - **透出真实 attach 错误**：`frida_jni.c` 的 5 秒超时分支保留 Frida 原始 `error->message`（例如 `unable to attach to process frozen by the cgroup freezer`），不再只显示 `attach timed out after 5s`；冻结错误识别也覆盖 `freeze`。
+  - **脱壳前 Java VM 活性闸门**：`DexDumpScript` 增加 2 秒 `JAVA_GATE_MS` 探测闸门与 `artReady`/`javaGateTimedOut` 统计；`Java.perform` 不回调时直接报“目标进程没有响应 Java VM 探测（可能不是主进程、是壳的幽灵进程，或进程被系统冻结）”，不再空扫约 12GB 后返回 0 个 DEX；`collectClassLoaderPaths()` / `collectAppDataDexPaths()` 改为在同一个 `Java.perform` 回调内同步执行，修复异步竞态导致路径为空；内存扫描通过 `setTimeout(0)` 离开 Java 回调后在 Frida JS 线程执行；内部脱壳脚本始终注入 Java 桥 prelude。
+  - 软件内日志统计行新增 `artReady` / `javaGateTimedOut`；Kotlin 新增 cgroup 命令白名单、幽灵进程排序与 ART 闸门相关测试。
+  - 版本升至 `0.2.22`（`pubspec.yaml` 0.2.22+24），MCP 工具数仍为 53；Kotlin **149 个测试全部通过**，Flutter 34 个测试全部通过，`flutter analyze` 无问题；生成的脱壳 JS 通过 Node 语法检查与同步/异步/超时三类闸门模拟。
+
 ## [0.2.21] — 2026-12-21
 
 - **修复梆梆加固企业版脱壳扫不到 DEX（基于 v0.2.20 诊断日志）**:
@@ -245,3 +255,4 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 [0.2.19]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.19
 [0.2.21]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.21
 [0.2.20]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.20
+[0.2.22]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.22

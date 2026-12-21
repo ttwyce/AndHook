@@ -85,6 +85,22 @@ object RootCommands {
 
     fun forceStop(pkg: String): String = "am force-stop ${safePkg(pkg)}"
 
+    /** Reads Android 16 cgroup-v2 freezer flag(s) for a PID (prints 0/1; no-op if absent). */
+    fun readCgroupFreeze(pid: Int): String {
+        val p = validPid(pid)
+        return freezeLoop(p, "cat")
+    }
+
+    /** Sets cgroup-v2 freezer flag(s) to 0 for a PID so frida can attach to cached apps. */
+    fun unfreezePid(pid: Int): String {
+        val p = validPid(pid)
+        return freezeLoop(p, "echo 0 >")
+    }
+
+    private fun freezeLoop(pid: Int, action: String): String =
+        "for f in /sys/fs/cgroup/apps/uid_*/pid_$pid/cgroup.freeze /sys/fs/cgroup/*/pid_$pid/cgroup.freeze; " +
+            "do [ -f \"\$f\" ] && $action \"\$f\"; done; true"
+
     /** Launches the launcher activity of [pkg] (monkey is present on AOSP images). */
     fun launchApp(pkg: String): String = "monkey -p ${safePkg(pkg)} -c android.intent.category.LAUNCHER 1"
 
@@ -128,5 +144,13 @@ object RootCommands {
         Regex(esc("tail -n ") + "\\d{1,3} " + esc("$LOG_FILE")),
         Regex("am force-stop [A-Za-z0-9_.]+"),
         Regex("monkey -p [A-Za-z0-9_.]+ -c android\\.intent\\.category\\.LAUNCHER 1"),
+        freezeRegex("cat"),
+        freezeRegex("echo 0 >"),
+    )
+
+    private fun freezeRegex(action: String): Regex = Regex(
+        Regex.escape("for f in /sys/fs/cgroup/apps/uid_*/pid_") + "\\d{1,7}" +
+            Regex.escape("/cgroup.freeze /sys/fs/cgroup/*/pid_") + "\\d{1,7}" +
+            Regex.escape("/cgroup.freeze; do [ -f \"\$f\" ] && $action \"\$f\"; done; true")
     )
 }

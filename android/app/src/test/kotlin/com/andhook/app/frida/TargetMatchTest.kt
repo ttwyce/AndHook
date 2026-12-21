@@ -107,6 +107,31 @@ class TargetMatchTest {
     }
 
     @Test
+    fun phantomForkIsRankedAfterRealZygoteChildMainProcess() {
+        val entries = listOf(
+            RuntimeManager.ProcEntry(1620, "zygote64", 0),
+            RuntimeManager.ProcEntry(3435, "com.greenpoint.android.mc10086.activity", 10431, ppid = 1620, threads = 210),
+            RuntimeManager.ProcEntry(3467, "com.greenpoint.android.mc10086.activity", 10431, ppid = 3435, threads = 7),
+        )
+        assertEquals(
+            listOf(3435, 3467),
+            ProcessMatch.matchEntries(
+                entries, "com.greenpoint.android.mc10086.activity",
+                includeSub = false, appUid = 10431, label = "中国移动",
+            ),
+        )
+        // Even without a zygote entry, the high-thread real process comes first.
+        val noZygote = listOf(
+            RuntimeManager.ProcEntry(3467, "com.demo.app", 10431, ppid = 3435, threads = 7),
+            RuntimeManager.ProcEntry(3435, "com.demo.app", 10431, ppid = 1620, threads = 210),
+        )
+        assertEquals(
+            listOf(3435, 3467),
+            ProcessMatch.matchEntries(noZygote, "com.demo.app", includeSub = false, appUid = 10431),
+        )
+    }
+
+    @Test
     fun sameUidSubprocessOnlyIncludedWhenEnabled() {
         val entries = listOf(
             RuntimeManager.ProcEntry(20655, "抖音", 10234),

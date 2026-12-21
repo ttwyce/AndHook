@@ -14,7 +14,7 @@ class McpRouter(
     private val log: (String) -> Unit = {},
 ) {
     companion object {
-        const val APP_VERSION = "0.2.21"
+        const val APP_VERSION = "0.2.22"
         const val PROTOCOL_PREFERRED = "2025-03-26"
         val SUPPORTED_PROTOCOLS = listOf("2025-03-26", "2025-06-18", "2024-11-05")
         const val SERVER_NAME = "andhook-mcp"

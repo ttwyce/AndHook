@@ -47,6 +47,7 @@ class DexDumpTest {
         assertTrue(js.contains("BaseDexClassLoader"))
         assertTrue(js.contains("ah_dex_dump_done"))
         assertTrue(js.contains("ah_dex_dump_error"))
+        assertTrue(js.contains("没有响应 Java VM 探测"))
         assertTrue(js.contains("\"job-1\""))
         assertTrue(js.contains("MAX_DEX = ${DexDumpScript.MAX_DEX_BYTES}"))
         assertTrue(js.contains("TOTAL_BUDGET = ${DexDumpScript.SCAN_BUDGET_MS}"))
@@ -66,8 +67,25 @@ class DexDumpTest {
         assertTrue(js.contains("repairAttempts"))
         assertTrue(js.contains("rejectHeader"))
         assertTrue(js.contains("javaReady"))
+        assertTrue(js.contains("artReady"))
+        assertTrue(js.contains("javaGateTimedOut"))
+        assertTrue(js.contains("JAVA_GATE_MS = ${DexDumpScript.JAVA_GATE_MS}"))
+        assertTrue(js.contains("beginScan"))
+        assertTrue(js.contains("setTimeout(function () { beginScan(collected); }, 0)"))
         assertTrue(js.contains("sendCandidate(hitPtr, realSize, true, 'repair')"))
         assertTrue(js.contains("deep = true"))
+    }
+
+    @Test fun statsLineIncludesJavaVmGateDiagnostics() {
+        val line = DexDumpStore.statsLine(mapOf(
+            "javaReady" to true,
+            "artReady" to false,
+            "javaGateTimedOut" to true,
+            "ranges" to 0,
+        ))
+        assertTrue(line.contains("javaReady=true"))
+        assertTrue(line.contains("artReady=false"))
+        assertTrue(line.contains("javaGateTimedOut=true"))
     }
 
     @Test fun collectorDeduplicatesValidatesAndWritesTempFiles() {

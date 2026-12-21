@@ -70,6 +70,8 @@ class EmbeddedCommandTest {
             RootCommands.tailLog(20),
             RootCommands.forceStop("com.example.app"),
             RootCommands.launchApp("com.example.app"),
+            RootCommands.readCgroupFreeze(3435),
+            RootCommands.unfreezePid(3435),
             "id",
             "kill 123 2>/dev/null; true",
         )

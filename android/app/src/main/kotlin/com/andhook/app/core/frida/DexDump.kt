@@ -23,6 +23,7 @@ object DexDumpScript {
     const val BANGCLE_SCAN_BUDGET_MS = 48_000L
     const val BANGCLE_STANDARD_BUDGET_MS = 18_000L
     const val CHUNK_BYTES = 16 * 1024 * 1024
+    const val JAVA_GATE_MS = 2_000L
 
     fun build(jobId: String, packer: String = PackerProfiles.AUTO, pkg: String = ""): String {
         val id = JSONObject.quote(jobId)
@@ -45,6 +46,7 @@ object DexDumpScript {
   var TOTAL_BUDGET = ${totalBudget};
   var STANDARD_BUDGET = ${standardBudget};
   var CHUNK = $CHUNK_BYTES;
+  var JAVA_GATE_MS = $JAVA_GATE_MS;
   var startedAt = Date.now();
   var totalDeadline = startedAt + TOTAL_BUDGET;
   var standardDeadline = startedAt + STANDARD_BUDGET;
@@ -52,7 +54,7 @@ object DexDumpScript {
     ranges: 0, scannedBytes: 0, skippedRanges: 0, skippedLargeRanges: 0,
     found: 0, deepCandidates: 0, deepInvalid: 0, repairAttempts: 0,
     sent: 0, sentBytes: 0, pathSent: 0, pathFiles: 0, mappedDexPaths: 0,
-    appDataDexFiles: 0, classLoaders: 0, javaReady: (typeof Java !== 'undefined'),
+    appDataDexFiles: 0, classLoaders: 0, javaReady: false, artReady: false, javaGateTimedOut: false,
     truncated: 0, invalid: 0, errors: 0, timedOut: false,
     profile: PROFILE, corruptMagicHits: 0,
     rejectVersion: 0, rejectHeader: 0, rejectTable: 0, rejectRange: 0
@@ -248,10 +250,8 @@ object DexDumpScript {
   function collectClassLoaderPaths() {
     var paths = {};
     try {
-      if (typeof Java === 'undefined') return paths;
-      Java.perform(function () {
-        var Base = null;
-        try { Base = Java.use('dalvik.system.BaseDexClassLoader'); } catch (eBase) {}
+      var Base = null;
+      try { Base = Java.use('dalvik.system.BaseDexClassLoader'); } catch (eBase) {}
         var loaderNames = {};
         var seeds = ['dalvik.system.BaseDexClassLoader', 'dalvik.system.PathClassLoader',
           'dalvik.system.DexClassLoader', 'dalvik.system.DelegateLastClassLoader',
@@ -309,7 +309,6 @@ object DexDumpScript {
             });
           } catch (e5) {}
         }
-      });
     } catch (e6) {}
     return paths;
   }
@@ -319,9 +318,7 @@ object DexDumpScript {
   function collectAppDataDexPaths() {
     var paths = {};
     try {
-      if (typeof Java === 'undefined') return paths;
-      Java.perform(function () {
-        var FileCls = Java.use('java.io.File');
+      var FileCls = Java.use('java.io.File');
         var roots = [];
         try {
           var ActivityThread = Java.use('android.app.ActivityThread');
@@ -365,7 +362,6 @@ object DexDumpScript {
           }
         }
         for (var r = 0; r < roots.length; r++) walk(roots[r], 0);
-      });
     } catch (e7) {}
     return paths;
   }
@@ -422,16 +418,19 @@ object DexDumpScript {
     }
   }
 
-  try {
-    var diskPaths = {};
-    try {
-      stats.javaReady = (typeof Java !== 'undefined');
-      var loaderPaths = collectClassLoaderPaths();
-      for (var lp in loaderPaths) diskPaths[lp] = true;
-      var appPaths = collectAppDataDexPaths();
-      for (var ap in appPaths) diskPaths[ap] = true;
-    } catch (ePaths) { stats.errors++; }
+  var gatePassed = false;
 
+  function finishWithError(message) {
+    gatePassed = true;
+    try { send({ type: 'ah_dex_dump_error', jobId: jobId, error: String(message) + (message && message.stack ? '\n' + message.stack : '') }); } catch (_e1) {}
+    try { send({ type: 'ah_dex_dump_done', jobId: jobId, stats: stats }); } catch (_e2) {}
+  }
+
+  function beginScan(javaDiskPaths) {
+    if (gatePassed) return;
+    gatePassed = true;
+    var diskPaths = javaDiskPaths || {};
+    try {
     // 1) Enumerate readable memory ranges; prioritize anonymous / memfd / app-data mappings.
     var targets = [];
     var seenRange = {};
@@ -498,13 +497,58 @@ object DexDumpScript {
         if (!okDeep) { deepStopped = true; break; }
       }
     }
-  } catch (e) {
-    stats.errors++;
-    try { send({ type: 'ah_dex_dump_error', jobId: jobId, error: String(e) + (e && e.stack ? '\n' + e.stack : '') }); } catch (_) {}
-    try { send({ type: 'ah_dex_dump_done', jobId: jobId, stats: stats }); } catch (_) {}
+    } catch (e) {
+      stats.errors++;
+      finishWithError(String(e) + (e && e.stack ? '\n' + e.stack : ''));
+      return;
+    }
+    send({ type: 'ah_dex_dump_done', jobId: jobId, stats: stats });
+  }
+
+  stats.javaReady = (typeof Java !== 'undefined');
+  if (!stats.javaReady) {
+    // No bridge at all (the internal dump script normally always gets the
+    // bundled Java bridge); fall back to the legacy pure-memory scan.
+    beginScan({});
     return;
   }
-  send({ type: 'ah_dex_dump_done', jobId: jobId, stats: stats });
+
+  var javaTimer = setTimeout(function () {
+    if (gatePassed) return;
+    stats.artReady = false;
+    stats.javaGateTimedOut = true;
+    finishWithError("目标进程没有响应 Java VM 探测（可能不是主进程、是壳的幽灵进程，或进程被系统冻结）");
+  }, JAVA_GATE_MS);
+
+  try {
+    Java.perform(function () {
+      if (gatePassed) return;
+      try {
+        // Callback runs on a real ART/JVM thread; path collection is synchronous
+        // from here so we never read the result objects before they are populated.
+        stats.artReady = true;
+        var loaderPaths = collectClassLoaderPaths();
+        var appPaths = collectAppDataDexPaths();
+        var collected = {};
+        for (var lp in loaderPaths) collected[lp] = true;
+        for (var ap in appPaths) collected[ap] = true;
+        try { clearTimeout(javaTimer); } catch (eClear) {}
+        // Leave the Java.perform callback before the long memory scan so the
+        // scan runs on Frida's JS thread instead of an ART/main callback.
+        setTimeout(function () { beginScan(collected); }, 0);
+      } catch (eJava) {
+        stats.errors++;
+        stats.artReady = false;
+        try { clearTimeout(javaTimer); } catch (eClear2) {}
+        finishWithError("Java VM 探测失败：" + String(eJava));
+      }
+    });
+  } catch (ePerform) {
+    stats.errors++;
+    stats.artReady = false;
+    try { clearTimeout(javaTimer); } catch (eClear3) {}
+    finishWithError("Java VM 探测失败：" + String(ePerform));
+  }
 })();
 """.trimIndent()
     }
@@ -920,7 +964,7 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
             val keys = listOf(
                 "ranges", "scannedBytes", "skippedRanges", "skippedLargeRanges",
                 "found", "deepCandidates", "deepInvalid", "repairAttempts", "corruptMagicHits",
-                "javaReady", "classLoaders", "pathsFound", "pathFiles", "pathSent", "mappedDexPaths",
+                "javaReady", "artReady", "javaGateTimedOut", "classLoaders", "pathsFound", "pathFiles", "pathSent", "mappedDexPaths",
                 "appDataDexFiles", "rejectVersion", "rejectHeader", "rejectTable", "rejectRange",
                 "sent", "sentBytes", "saved", "repaired", "shellDexes", "stubMethods", "duplicates",
                 "invalid", "invalidDex", "truncated", "errors", "timedOut", "firstInvalid",

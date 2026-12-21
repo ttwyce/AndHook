@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.21** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.22** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 

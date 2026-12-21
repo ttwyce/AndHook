@@ -36,14 +36,14 @@ object ProcessMatch {
         appUid: Int = -1,
         label: String = "",
     ): List<Int> {
-        val mainByName = procs.filter { it.name == pkg }.map { it.pid }.sorted()
-        if (mainByName.isNotEmpty()) {
+        val mainEntries = procs.filter { it.name == pkg }
+        if (mainEntries.isNotEmpty()) {
             val subByName = if (includeSub) {
                 procs.filter { it.name.startsWith("$pkg:") }.map { it.pid }.sorted()
             } else {
                 emptyList()
             }
-            return mainByName + subByName
+            return sortMainProcesses(mainEntries, procs) + subByName
         }
         val uidProcs = if (appUid > 0) procs.filter { it.uid == appUid } else emptyList()
         val candidates = when {
@@ -54,17 +54,41 @@ object ProcessMatch {
         if (candidates.isEmpty()) {
             return if (includeSub) procs.filter { it.name.startsWith("$pkg:") }.map { it.pid }.sorted() else emptyList()
         }
-        val main = ArrayList<Int>()
+        val main = ArrayList<RuntimeManager.ProcEntry>()
         val sub = ArrayList<Int>()
         for (p in candidates) {
             val subName = p.name.startsWith("$pkg:")
             if (subName) {
                 if (includeSub) sub.add(p.pid)
             } else {
-                main.add(p.pid)
+                main.add(p)
             }
         }
-        return main.sorted() + sub.sorted()
+        return sortMainProcesses(main, procs) + sub.sorted()
+    }
+
+    /**
+     * A hardened app can fork a same-named "phantom" process (no ART/JVM) whose
+     * parent is the real app process. Real Android app processes are forked by
+     * zygote and have many threads, so rank zygote children first, then larger
+     * thread counts, then lower PID (stable for unit-test fixtures with no /proc metadata).
+     */
+    private fun sortMainProcesses(main: List<RuntimeManager.ProcEntry>, all: List<RuntimeManager.ProcEntry>): List<Int> {
+        fun score(p: RuntimeManager.ProcEntry): Int {
+            if (p.ppid > 1) {
+                val parent = all.firstOrNull { it.pid == p.ppid }
+                if (parent != null && parent.name.contains("zygote", ignoreCase = true)) return 2
+                if (parent != null) return 0
+            }
+            if (p.threads >= 16) return 2
+            if (p.threads > 0) return 1
+            return 1
+        }
+        return main.sortedWith(
+            compareByDescending<RuntimeManager.ProcEntry> { score(it) }
+                .thenByDescending { it.threads }
+                .thenBy { it.pid }
+        ).map { it.pid }
     }
 
     /** Glob match for process names: `*` matches any sequence (e.g. `com.foo:*`, `*:push`). */

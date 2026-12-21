@@ -633,8 +633,15 @@ JNIEXPORT jlong JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeAttach
     g_object_unref(cancellable);
     g_object_unref(device);
     if (session == NULL) {
-        if (timed_out) ah_set_error("attach timed out after 5s");
-        else ah_set_error("%s", error != NULL ? error->message : "attach failed");
+        if (timed_out) {
+            if (error != NULL && error->message != NULL && error->message[0] != '\0') {
+                ah_set_error("attach timed out after 5s: %s", error->message);
+            } else {
+                ah_set_error("attach timed out after 5s");
+            }
+        } else {
+            ah_set_error("%s", error != NULL ? error->message : "attach failed");
+        }
         if (error != NULL) g_clear_error(&error);
         return -1;
     }

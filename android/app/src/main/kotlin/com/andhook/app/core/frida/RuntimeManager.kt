@@ -16,6 +16,7 @@ import com.andhook.app.core.model.Settings
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Owns the injection lifecycle per package (DESIGN §3.6, §6.2–§6.6):
@@ -72,7 +73,7 @@ class RuntimeManager(
 
     data class Bundle(val name: String, val source: String)
 
-    data class ProcEntry(val pid: Int, val name: String, val uid: Int = -1)
+    data class ProcEntry(val pid: Int, val name: String, val uid: Int = -1, val ppid: Int = 0, val threads: Int = 0)
 
     class Backoff(var failures: Int = 0, var nextAttemptAt: Long = 0L)
 
@@ -305,6 +306,7 @@ class RuntimeManager(
         val primaryPid = matched.first()
         val pids = if (onlyPids != null) matched.filter { it in onlyPids } else matched
         if (pids.isEmpty()) return runtimeMap(pkg)
+        val preferredPid = if (primaryPid in pids) primaryPid else pids.first()
         val rt = runtimes.getOrPut(pkg) { AppRuntime(pkg) }
         var lastError: String? = null
         var newSessions = 0
@@ -312,17 +314,30 @@ class RuntimeManager(
 
         for (pid in pids) {
             if (rt.sessions.containsKey(pid)) continue
-            if (isFrozen(pid)) {
-                // Never silently skip a stopped-looking pid: try the native attach anyway
-                // (with its own cancellable timeout) and let frida decide.
-                engineLog.warn("attach $pkg pid=$pid process state looks stopped/frozen; attempting anyway", pkg)
+            if (isFrozenRobust(pid)) {
+                if (unfreezeProcess(pid)) {
+                    engineLog.info("attach $pkg pid=$pid: unfroze cgroup freezer before attach", pkg)
+                    lastFrozenLogKey = ""
+                } else {
+                    frozenSkipped++
+                    lastError = "目标进程被系统冻结（pid=$pid，cgroup.freeze=1）"
+                    val key = "$pkg:$pid"
+                    if (lastFrozenLogKey != key) {
+                        lastFrozenLogKey = key
+                        engineLog.warn("attach $pkg pid=$pid deferred: process is frozen by the system; will retry", pkg)
+                    }
+                    continue
+                }
             }
             var sessionId = -1L
             try {
                 sessionId = engine.attach(deviceId, pid)
                 val session = SessionState(pkg, pid, sessionId)
                 rt.sessions[pid] = session
-                if (rt.mainPid == 0 || pid == primaryPid) rt.mainPid = pid
+                // Only the preferred (real main) PID may become mainPid. A hardened app can
+                // fork a same-named phantom process; letting it win when the main PID fails
+                // makes dex dump/UI attach to a process with no ART/Java VM.
+                if (pid == preferredPid) rt.mainPid = pid
                 sessionIndex[sessionId] = pkg
                 val failures = loadScripts(rt, session, null)
                 if (failures > 0 && session.scripts.isEmpty() && hasBundles(pkg)) {
@@ -787,11 +802,42 @@ class RuntimeManager(
         scriptStates[pkg]?.remove(name)
     }
 
+    private fun isArtLikelyPid(pid: Int): Boolean {
+        val meta = readProcMeta(pid.toString())
+        val ppid = meta.second
+        val threads = meta.third
+        if (ppid > 1) {
+            val cmd = runCatching { File("/proc/$ppid/cmdline").readBytes() }.getOrNull()
+            if (cmd != null && cmd.isNotEmpty()) {
+                val parentName = String(cmd, Charsets.UTF_8).substringBefore('\u0000')
+                if (parentName.contains("zygote", ignoreCase = true)) return true
+                if (parentName.isNotBlank()) return false
+            }
+        }
+        return threads >= 16
+    }
+
+    private fun orderedDumpSessions(rt: AppRuntime): List<SessionState> {
+        val list = rt.sessions.values.toList()
+        return list.sortedWith(
+            compareByDescending<SessionState> { it.pid == rt.mainPid }
+                .thenByDescending { isArtLikelyPid(it.pid) }
+                .thenByDescending { readProcMeta(it.pid.toString()).third }
+                .thenBy { it.pid }
+        )
+    }
+
+    private fun isNoJavaVmDumpError(error: String): Boolean {
+        val e = error.lowercase()
+        return e.contains("java vm") || e.contains("java 桥") || e.contains("幽灵进程")
+    }
+
     /**
-     * One-shot in-memory DEX dump: attaches when needed, loads a temporary Frida
-     * scanner script (never persisted to script storage) into the primary session,
-     * receives validated DEX bytes as binary script messages, and returns the
-     * deduplicated temp files. The caller persists them via DexDumpStore.
+     * One-shot in-memory DEX dump: attaches when needed, picks the session most
+     * likely to be the real ART main process (not a packer's same-named phantom
+     * process), unfreezes cached targets when root is available, loads a temporary
+     * Frida scanner script (never persisted) on that session, receives validated
+     * DEX bytes as binary messages, and returns deduplicated temp files.
      */
     fun dumpDexMemory(pkg: String, timeoutMs: Long = 50_000L, packer: String = PackerProfiles.AUTO): DexDumpCollector.DumpResult {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
@@ -805,8 +851,82 @@ class RuntimeManager(
             attach(pkg, "dex-dump")
             rt = runtimes[pkg]
         }
-        val session = rt?.primary
-            ?: throw CoreException("APP_NOT_RUNNING", "$pkg 没有可用的注入会话", "请先启动目标应用，或到详情页点击“重启应用”")
+        val sessions = rt?.let { orderedDumpSessions(it) }.orEmpty()
+        if (sessions.isEmpty()) {
+            throw CoreException("APP_NOT_RUNNING", "$pkg 没有可用的注入会话", "请先启动目标应用，或到详情页点击“重启应用”")
+        }
+        var last: DexDumpCollector.DumpResult? = null
+        var frozenPid = -1
+        for ((idx, session) in sessions.withIndex()) {
+            if (isFrozenRobust(session.pid)) {
+                if (unfreezeProcess(session.pid)) {
+                    engineLog.info("dex dump $pkg pid=${session.pid}: unfroze cgroup freezer before dump", pkg)
+                } else {
+                    frozenPid = session.pid
+                    engineLog.warn(
+                        "dex dump $pkg pid=${session.pid} deferred: target is frozen by the system (cgroup.freeze=1)",
+                        pkg,
+                    )
+                    continue
+                }
+            }
+            val watchdog = startUnfreezeWatchdog(session.pid)
+            val result = try {
+                runDexDumpOnSession(pkg, session, resolvedPacker, timeoutMs)
+            } finally {
+                watchdog?.stop()
+            }
+            if (result.ok || !isNoJavaVmDumpError(result.error) || idx == sessions.lastIndex) return result
+            last = result
+            engineLog.warn(
+                "dex dump $pkg pid=${session.pid} has no usable Java VM (${result.error.take(160)}); trying another session",
+                pkg,
+            )
+        }
+        if (frozenPid > 0) {
+            throw CoreException(
+                "APP_FROZEN",
+                "目标进程被系统冻结（pid=$frozenPid，cgroup.freeze=1）",
+                "请将目标应用切回前台后重试，或确认 root 授权后由 AndHook 自动解冻",
+            )
+        }
+        return last ?: throw CoreException("APP_NOT_RUNNING", "$pkg 没有可用的注入会话", "请先启动目标应用，或到详情页点击“重启应用”")
+    }
+
+    private class UnfreezeWatchdog(private val running: AtomicBoolean, private val thread: Thread) {
+        fun stop() {
+            running.set(false)
+            thread.interrupt()
+        }
+    }
+
+    /** Periodically clears cgroup.freeze (root) while a dump runs, countering AMS re-freezing a cached app. */
+    private fun startUnfreezeWatchdog(pid: Int): UnfreezeWatchdog? {
+        if (!su.isRootAvailable()) return null
+        val running = AtomicBoolean(true)
+        val thread = Thread {
+            while (running.get()) {
+                runCatching { su.run(RootCommands.unfreezePid(pid), timeoutSec = 2) }
+                try {
+                    Thread.sleep(1_500)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "andhook-unfreeze-$pid"
+            start()
+        }
+        return UnfreezeWatchdog(running, thread)
+    }
+
+    private fun runDexDumpOnSession(
+        pkg: String,
+        session: SessionState,
+        resolvedPacker: String,
+        timeoutMs: Long,
+    ): DexDumpCollector.DumpResult {
         val jobId = "d" + java.lang.Long.toString(System.currentTimeMillis(), 36) +
             java.lang.Integer.toHexString(java.util.concurrent.ThreadLocalRandom.current().nextInt(0x100, 0xFFFF))
         val tempDir = File(File(context.filesDir, "dex_dump_tmp"), jobId)
@@ -818,13 +938,9 @@ class RuntimeManager(
         var scriptId = -1L
         try {
             val rawScript = DexDumpScript.build(jobId, resolvedPacker, pkg)
-            // Frida 17 removed the global Java bridge; classloader/app-data DEX
-            // path discovery needs the same prelude used by user scripts.
-            val scriptSource = if (settingsProvider().prelude) {
-                scriptManager.compose(scriptManager.prelude(), rawScript)
-            } else {
-                rawScript
-            }
+            // Always inject the Java bridge prelude for the internal dump script: the
+            // Java-VM round-trip gate and classloader/app-data discovery depend on it.
+            val scriptSource = scriptManager.compose(scriptManager.prelude(), rawScript)
             engine.loadScript(session.sessionId, scriptSource, "dex-dump:$jobId") { id ->
                 scriptId = id
                 dexDumpCaptures[id] = DexDumpCapture(collector, session.sessionId)
@@ -851,6 +967,7 @@ class RuntimeManager(
                 "error=${result.error.take(200)}",
             pkg,
         )
+        if (!result.ok) runCatching { tempDir.deleteRecursively() }
         return result
     }
 
@@ -1045,7 +1162,8 @@ class RuntimeManager(
         if (info.connected && info.deviceId >= 0) {
             val fromFrida = runCatching {
                 engine.enumerateProcesses(info.deviceId).map {
-                    ProcEntry(it.pid, it.name, readProcUid(it.pid.toString()))
+                    val meta = readProcMeta(it.pid.toString())
+                    ProcEntry(it.pid, it.name, meta.first, meta.second, meta.third)
                 }
             }.getOrNull()
             if (!fromFrida.isNullOrEmpty()) return fromFrida
@@ -1061,15 +1179,28 @@ class RuntimeManager(
             val bytes = runCatching { File("/proc/$n/cmdline").readBytes() }.getOrNull() ?: continue
             if (bytes.isEmpty()) continue
             val name = String(bytes, Charsets.UTF_8).substringBefore('\u0000').trim()
-            if (name.isNotEmpty()) out.add(ProcEntry(pid, name, readProcUid(n)))
+            if (name.isNotEmpty()) {
+                val meta = readProcMeta(n)
+                out.add(ProcEntry(pid, name, meta.first, meta.second, meta.third))
+            }
         }
         return out
     }
 
-    private fun readProcUid(pid: String): Int {
-        val status = runCatching { File("/proc/$pid/status").readText() }.getOrNull() ?: return -1
-        val line = status.lineSequence().firstOrNull { it.startsWith("Uid:") } ?: return -1
-        return line.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: -1
+    /** Returns (uid, ppid, threads) from /proc/<pid>/status; missing values are -1/0. */
+    private fun readProcMeta(pid: String): Triple<Int, Int, Int> {
+        val status = runCatching { File("/proc/$pid/status").readText() }.getOrNull() ?: return Triple(-1, 0, 0)
+        var uid = -1
+        var ppid = 0
+        var threads = 0
+        for (line in status.lineSequence()) {
+            when {
+                line.startsWith("Uid:") -> uid = line.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: -1
+                line.startsWith("PPid:") -> ppid = line.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: 0
+                line.startsWith("Threads:") -> threads = line.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: 0
+            }
+        }
+        return Triple(uid, ppid, threads)
     }
 
     /** Application UID for [pkg] (used to match processes that renamed their argv[0]). */
@@ -1085,8 +1216,38 @@ class RuntimeManager(
         }.getOrDefault("")
     }
 
-    /** Heuristic: stopped/traced processes are very likely frozen by the cgroup freezer. */
-    fun isFrozen(pid: Int): Boolean {
+    /**
+     * Android 16 cgroup-v2 freezer freezes cached app processes without changing
+     * /proc/<pid>/stat state to T/t. Resolve the process's cgroup path and read
+     * `cgroup.freeze`; fall back to the root glob when /proc or cgroupfs is not
+     * readable by the app process.
+     */
+    private fun cgroupFreezeFile(pid: Int): File? {
+        val lines = runCatching { File("/proc/$pid/cgroup").readLines() }.getOrNull() ?: return null
+        for (line in lines) {
+            val sep = line.indexOf("::")
+            if (sep < 0) continue
+            val rel = line.substring(sep + 2).trim().removePrefix("/")
+            if (rel.isEmpty()) continue
+            val f = File("/sys/fs/cgroup/$rel/cgroup.freeze")
+            if (f.isFile) return f
+        }
+        return null
+    }
+
+    private fun cgroupFreezeRaw(pid: Int, allowRoot: Boolean = true): List<String> {
+        val direct = cgroupFreezeFile(pid)
+        if (direct != null) {
+            val v = runCatching { direct.readText().trim() }.getOrNull()
+            if (v != null) return v.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        }
+        if (!allowRoot || !su.isRootAvailable()) return emptyList()
+        val r = su.run(RootCommands.readCgroupFreeze(pid), timeoutSec = 2)
+        if (!r.ok) return emptyList()
+        return r.output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun statStopped(pid: Int): Boolean {
         val stat = runCatching { File("/proc/$pid/stat").readText() }.getOrNull() ?: return false
         val idx = stat.lastIndexOf(')')
         if (idx < 0 || idx + 2 >= stat.length) return false
@@ -1094,9 +1255,38 @@ class RuntimeManager(
         return state == 'T' || state == 't'
     }
 
+    /** Frozen by cgroup freezer or stopped (T/t) — frida 17 refuses to attach to frozen targets. */
+    fun isFrozen(pid: Int): Boolean = statStopped(pid) || cgroupFreezeRaw(pid, allowRoot = false).any { it == "1" }
+
+    /** Like [isFrozen] but falls back to a root-shell read when /proc or cgroupfs is restricted. */
+    private fun isFrozenRobust(pid: Int): Boolean = statStopped(pid) || cgroupFreezeRaw(pid, allowRoot = true).any { it == "1" }
+
+    /**
+     * Tries to clear cgroup.freeze (Android 16 apps uid cgroup) via root when available.
+     * Returns true when the target is no longer frozen/stopped.
+     */
+    fun unfreezeProcess(pid: Int): Boolean {
+        if (!isFrozenRobust(pid)) return true
+        val direct = cgroupFreezeFile(pid)
+        if (direct != null) {
+            runCatching { direct.writeText("0") }
+        }
+        if (isFrozenRobust(pid) && su.isRootAvailable()) {
+            val r = su.run(RootCommands.unfreezePid(pid), timeoutSec = 4)
+            if (!r.ok) {
+                engineLog.warn("unfreeze pid=$pid failed: ${(r.output + r.error).take(160)}")
+            }
+        }
+        repeat(6) {
+            if (!isFrozenRobust(pid)) return true
+            Thread.sleep(50)
+        }
+        return !isFrozenRobust(pid)
+    }
+
     private fun isFrozenError(message: String): Boolean {
         val m = message.lowercase()
-        return m.contains("frozen") || m.contains("freezer")
+        return m.contains("frozen") || m.contains("freezer") || m.contains("freeze")
     }
 
     private fun attachHint(msg: String): String = when {
