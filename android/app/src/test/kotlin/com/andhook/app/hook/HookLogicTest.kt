@@ -188,6 +188,15 @@ class JsGeneratorTest {
         assertTrue(js.contains("__args[0] = 'it\\'s';"))
     }
 
+    @Test fun generatedScriptProbesJavaBridgeAndReportsNoOverloadMatch() {
+        val js = JsGenerator.generateOne(hook(0) { copy(resultValues = "true") })
+        assertTrue(js.contains("type: '__AH_READY'"))
+        assertTrue(js.contains("__ahFailed"))
+        assertTrue(js.contains("no matching overload: ' + methodName"))
+        assertTrue(js.contains("hooks installed"))
+        assertTrue(js.contains("Java bridge unavailable"))
+    }
+
     @Test fun disabledHooksAreSkipped() {
         val js = JsGenerator.generate(listOf(
             HookConfig(mode = 0, className = "a.B", methodName = "on", resultValues = "true", enable = true),

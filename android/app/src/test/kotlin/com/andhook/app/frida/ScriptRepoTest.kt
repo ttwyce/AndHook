@@ -124,6 +124,15 @@ class ScriptRepoTest {
     }
 
     @Test
+    fun composeAddsJavaBridgeReadyProbeBeforeUserCode() {
+        val mgr = ScriptManager(tempDir())
+        val wrapped = mgr.compose("var Java = {};", "console.log('user');")
+        assertTrue(wrapped.contains("'__AH_READY'"))
+        assertTrue(wrapped.indexOf("'__AH_READY'") < wrapped.indexOf("console.log('user')"))
+        assertEquals("console.log('user')", mgr.compose("", "console.log('user')"))
+    }
+
+    @Test
     fun builtInTemplatesCoverFourUseCases() {
         val all = ScriptTemplates.ALL
         assertEquals(4, all.size)

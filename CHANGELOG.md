@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.11] — 2026-12-21
+
+### Fixed
+
+- **Hooks not taking effect although scripts loaded ("hook不生效，但直接使用 frida 完全正常")**: `frida_jni.c` no longer starts a second `GMainLoop` on frida's default main context (frida-core already runs its own `frida-main-loop` thread); the duplicate loop competed for script messages, timers and `Java.perform` async callbacks. Also stopped forcing `FRIDA_SCRIPT_RUNTIME_QJS` so script runtime selection matches frida defaults.
+- **Inject before app startup**: `RuntimeManager.relaunch()` now follows the `frida -f` flow — force-stop, `engine.spawn` suspended, attach + load all scripts, then `engine.resume` — instead of polling and attaching several seconds after a normal launch. Falls back to the previous root launch path if spawn is unavailable.
+- **Silent hook failures are now visible**: generated scripts count installed/failed hooks, throw and record `ERROR` (`subType=hook_install`) when an overload does not match instead of silently skipping, and emit `__AH_READY` probes after the prelude and after `Java.perform` installation. `ScriptLog` records failed probes as `ERROR/ready` and success probes as info logs.
+- Diagnostics: export now includes each app's configured hooks and extension keys; `server`/`frida_version` reports no longer flag external mode or an unreported server version as failures, and native detail no longer surfaces a stale thread-local error.
+- Bumped app/MCP version strings to `0.2.11` (`pubspec.yaml` 0.2.11+13). Added 3 Kotlin tests (113 Kotlin tests total).
+
 ## [0.2.10] — 2026-12-21
 
 ### Fixed
@@ -111,6 +121,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.11]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.11
 [0.2.10]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.10
 [0.2.9]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.9
 [0.2.8]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.8
