@@ -6,16 +6,20 @@ import 'package:andhook/core/state/providers.dart';
 import 'package:andhook/core/theme.dart';
 import 'package:andhook/core/widgets/common.dart';
 import 'package:andhook/features/home/home_page.dart';
+import 'package:andhook/features/shell/home_shell.dart';
 import 'package:andhook/features/logs/logs_page.dart';
 import 'package:andhook/features/app_detail/app_detail_page.dart';
 import 'package:andhook/features/script_edit/script_edit_page.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _FakeBridge implements CoreBridge {
-  _FakeBridge({this.reverseApps = false});
+  _FakeBridge({this.reverseApps = false, this.backGuard = true});
   final bool reverseApps;
+  final bool backGuard;
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final calls = <String>[];
   final lastArgs = <String, Map<String, dynamic>?>{};
@@ -31,7 +35,7 @@ class _FakeBridge implements CoreBridge {
     lastArgs[method] = args == null ? null : Map<String, dynamic>.from(args);
     switch (method) {
       case 'getSettings':
-        return Settings.defaults().copyWith(mcpToken: 'a' * 48).toJson();
+        return Settings.defaults().copyWith(mcpToken: 'a' * 48, backGuard: backGuard).toJson();
       case 'getStatus':
         return {
           'injectMode': 'external',
@@ -378,5 +382,96 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.lastArgs['appSetInjectTiming']?['delaySec'], 5);
     expect(bridge.lastArgs['appSetInjectTiming']?['processFilter'], 'com.demo.one:*');
+  });
+
+
+  testWidgets('HomeShell back guard requires two presses on Home and returns Home from other tabs', (tester) async {
+    final popCalls = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'SystemNavigator.pop') popCalls.add(call.method);
+        return null;
+      },
+    );
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+
+    GoRouter makeRouter(String initial) => GoRouter(
+          initialLocation: initial,
+          routes: [
+            GoRoute(path: '/', builder: (c, s) => const HomeShell(tab: 0)),
+            GoRoute(path: '/records', builder: (c, s) => const HomeShell(tab: 1)),
+            GoRoute(path: '/scripts', builder: (c, s) => const HomeShell(tab: 2)),
+            GoRoute(path: '/settings', builder: (c, s) => const HomeShell(tab: 3)),
+          ],
+        );
+
+    // First back press on Home only shows the hint; second press within 2s exits.
+    final router = makeRouter('/');
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(_FakeBridge())],
+      child: MaterialApp.router(
+        theme: buildAndHookTheme(Brightness.light),
+        routerConfig: router,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.text('再按一次返回键退出 AndHook'), findsOneWidget);
+    expect(popCalls, isEmpty);
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(popCalls, hasLength(1));
+
+    // Back on a non-home tab returns to Home instead of exiting.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    final router2 = makeRouter('/records');
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(_FakeBridge())],
+      child: MaterialApp.router(
+        key: const ValueKey('records-app'),
+        theme: buildAndHookTheme(Brightness.light),
+        routerConfig: router2,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(router2.routerDelegate.currentConfiguration.uri.path, '/');
+    expect(popCalls, hasLength(1));
+    expect(find.text('再按一次返回键退出 AndHook'), findsNothing);
+  });
+
+  testWidgets('HomeShell back guard can be turned off in settings', (tester) async {
+    final popCalls = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'SystemNavigator.pop') popCalls.add(call.method);
+        return null;
+      },
+    );
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final router = GoRouter(
+      initialLocation: '/',
+      routes: [GoRoute(path: '/', builder: (c, s) => const HomeShell(tab: 0))],
+    );
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(_FakeBridge(backGuard: false))],
+      child: MaterialApp.router(
+        theme: buildAndHookTheme(Brightness.light),
+        routerConfig: router,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(popCalls, hasLength(1));
+    expect(find.text('再按一次返回键退出 AndHook'), findsNothing);
   });
 }

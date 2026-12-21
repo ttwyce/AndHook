@@ -166,6 +166,7 @@ class _HomePageState extends ConsumerState<HomePage> {
         ],
       ),
       floatingActionButton: FloatingActionButton.small(
+        heroTag: 'home-add-app',
         tooltip: s.addApp,
         onPressed: _addByPackage,
         child: const Icon(Icons.add),

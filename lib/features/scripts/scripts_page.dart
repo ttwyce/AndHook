@@ -169,6 +169,7 @@ class _ScriptsPageState extends ConsumerState<ScriptsPage> {
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
+        heroTag: 'scripts-new-script',
         onPressed: _pickAppThenNew,
         icon: const Icon(Icons.add),
         label: Text(s.newScript),

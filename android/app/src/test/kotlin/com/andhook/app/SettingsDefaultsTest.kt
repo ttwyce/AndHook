@@ -26,6 +26,7 @@ class SettingsDefaultsTest {
         assertFalse(s.recordHex)
         assertTrue(s.prelude)
         assertTrue(s.notifyOnInjectSuccess)
+        assertTrue(s.backGuard)
         val ext = ExtensionCatalog.defaults()
         assertFalse(ext.optBoolean("all", true))
         assertFalse(ext.optJSONObject("recordSettings")!!.optBoolean("enable", true))
@@ -36,6 +37,13 @@ class SettingsDefaultsTest {
         val json = Settings().copy(notifyOnInjectSuccess = false).toJson()
         assertFalse(Settings.fromJson(json).notifyOnInjectSuccess)
         assertTrue(Settings.fromJson(JSONObject()).notifyOnInjectSuccess)
+    }
+
+    @Test
+    fun backGuardSettingRoundTrips() {
+        val json = Settings().copy(backGuard = false).toJson()
+        assertFalse(Settings.fromJson(json).backGuard)
+        assertTrue(Settings.fromJson(JSONObject()).backGuard)
     }
 
     @Test

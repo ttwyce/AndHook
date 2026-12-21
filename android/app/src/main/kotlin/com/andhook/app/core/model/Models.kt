@@ -80,6 +80,7 @@ data class Settings(
     var autoAttachSubprocess: Boolean = false,
     var prelude: Boolean = true,
     var notifyOnInjectSuccess: Boolean = true,
+    var backGuard: Boolean = true,
     var maxRecordsMb: Int = 20,
     var recordStack: Boolean = false,
     var recordBase64: Boolean = false,
@@ -111,6 +112,7 @@ data class Settings(
         o.put("autoAttachSubprocess", autoAttachSubprocess)
         o.put("prelude", prelude)
         o.put("notifyOnInjectSuccess", notifyOnInjectSuccess)
+        o.put("backGuard", backGuard)
         o.put("maxRecordsMb", maxRecordsMb)
         o.put("recordStack", recordStack)
         o.put("recordBase64", recordBase64)
@@ -139,7 +141,7 @@ data class Settings(
     companion object {
         private val KNOWN = setOf(
             "injectMode", "host", "port", "embeddedPort", "autostart", "autoAttach",
-            "autoRelaunch", "autoAttachSubprocess", "prelude", "notifyOnInjectSuccess", "maxRecordsMb",
+            "autoRelaunch", "autoAttachSubprocess", "prelude", "notifyOnInjectSuccess", "backGuard", "maxRecordsMb",
             "recordStack", "recordBase64", "recordHex", "redact", "fuseThreshold",
             "mcpEnabled", "mcpPort", "mcpLan", "mcpToken", "theme", "locale",
         )
@@ -163,6 +165,7 @@ data class Settings(
                 autoAttachSubprocess = o.bool("autoAttachSubprocess", d.autoAttachSubprocess),
                 prelude = o.bool("prelude", d.prelude),
                 notifyOnInjectSuccess = o.bool("notifyOnInjectSuccess", d.notifyOnInjectSuccess),
+                backGuard = o.bool("backGuard", d.backGuard),
                 maxRecordsMb = o.int("maxRecordsMb", d.maxRecordsMb),
                 recordStack = o.bool("recordStack", d.recordStack),
                 recordBase64 = o.bool("recordBase64", d.recordBase64),

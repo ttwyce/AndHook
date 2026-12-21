@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.15** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.16** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -21,6 +21,7 @@ Version **v0.2.15** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 ## Feature map
 
 - **Home** — installed-app list with real app icons (search / only-configured / only-running; enabled apps sorted to the top), global enable switch, engine status card with **Root activation status** (su detection, authorization state, Magisk/KernelSU/APatch manager, one-tap re-check), add app by package name.
+- **Back-key guard** — system Back on the Home tab only exits after a second press within 2 seconds (first press shows “再按一次返回键退出 AndHook”); Back on 记录 / 脚本 / 设置 returns to Home instead of exiting. Sub-pages keep normal Back navigation. Toggle **返回键防误触** in Settings → Behavior (on by default) restores immediate exit when off.
 - **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / clear-fuse / auto-attach; **注入时机** settings (auto-attach delay 0–300 s and optional process-name filter with `*` wildcard); per-script **运行状态** (运行中 / 未加载 / 加载失败 / 运行报错, PID, last error, log & record counters), one-tap **查看日志**, and log filtering by script + level (records also filterable by script).
 - **Hook editor** — 12-field `HookConfig`, 11 hook modes, value syntax (`string/int/boolean/null/class(...)`), validation, save → auto generate JS.
 - **Script repository** — per-app scripts, built-in templates (empty / Java hook / native hook / SSL pinning), file/clipboard import, generated `__generated__.js` read-only view, hot reload, per-script enable.

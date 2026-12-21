@@ -2,6 +2,17 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.16] — 2026-12-21
+
+### Added
+
+- **Back-key accidental-exit guard**: the four main tabs are now wrapped in a `PopScope`. On the Home tab, the first Back press only shows a hint (再按一次返回键退出 AndHook); a second press within 2 seconds exits the app via `SystemNavigator.pop()`. On 记录 / 脚本 / 设置, Back returns to the Home tab instead of dropping straight to the desktop. All detail/editor pages keep normal one-press Back navigation (and the script editor's unsaved-changes guard still applies). Added Settings → Behavior → **返回键防误触** (`backGuard`, default on, synced to Kotlin `Settings` and `config/settings.json`); turning it off restores immediate exit.
+- Bumped version to `0.2.16` (`pubspec.yaml` 0.2.16+18). Added pure `BackGuard` tests and widget tests for double-press exit, tab fallback and the off switch (30 Flutter tests total; 133 Kotlin tests total).
+
+### Fixed
+
+- Gave the Home and Scripts floating action buttons distinct `heroTag`s; both live in the same `HomeShell` `IndexedStack`, and sharing Flutter's default FAB hero tag caused "multiple heroes share the same tag" assertion errors during route transitions.
+
 ## [0.2.15] — 2026-12-21
 
 ### Added
@@ -165,6 +176,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.16]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.16
 [0.2.15]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.15
 [0.2.14]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.14
 [0.2.13]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.13

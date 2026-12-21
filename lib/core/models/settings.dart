@@ -12,6 +12,7 @@ class Settings {
     required this.autoAttachSubprocess,
     required this.prelude,
     required this.notifyOnInjectSuccess,
+    required this.backGuard,
     required this.maxRecordsMb,
     required this.recordStack,
     required this.recordBase64,
@@ -37,6 +38,7 @@ class Settings {
   final bool autoAttachSubprocess;
   final bool prelude;
   final bool notifyOnInjectSuccess;
+  final bool backGuard;
   final int maxRecordsMb;
   final bool recordStack;
   final bool recordBase64;
@@ -62,6 +64,7 @@ class Settings {
         autoAttachSubprocess: false,
         prelude: true,
         notifyOnInjectSuccess: true,
+        backGuard: true,
         maxRecordsMb: 20,
         recordStack: false,
         recordBase64: false,
@@ -78,7 +81,7 @@ class Settings {
 
   static const _known = <String>{
     'injectMode', 'host', 'port', 'embeddedPort', 'autostart', 'autoAttach',
-    'autoRelaunch', 'autoAttachSubprocess', 'prelude', 'notifyOnInjectSuccess', 'maxRecordsMb',
+    'autoRelaunch', 'autoAttachSubprocess', 'prelude', 'notifyOnInjectSuccess', 'backGuard', 'maxRecordsMb',
     'recordStack', 'recordBase64', 'recordHex', 'redact', 'fuseThreshold',
     'mcpEnabled', 'mcpPort', 'mcpLan', 'mcpToken', 'theme', 'locale',
   };
@@ -105,6 +108,7 @@ class Settings {
           _bool(json['autoAttachSubprocess'], d.autoAttachSubprocess),
       prelude: _bool(json['prelude'], d.prelude),
       notifyOnInjectSuccess: _bool(json['notifyOnInjectSuccess'], d.notifyOnInjectSuccess),
+      backGuard: _bool(json['backGuard'], d.backGuard),
       maxRecordsMb: _int(json['maxRecordsMb'], d.maxRecordsMb),
       recordStack: _bool(json['recordStack'], d.recordStack),
       recordBase64: _bool(json['recordBase64'], d.recordBase64),
@@ -133,6 +137,7 @@ class Settings {
         'autoAttachSubprocess': autoAttachSubprocess,
         'prelude': prelude,
         'notifyOnInjectSuccess': notifyOnInjectSuccess,
+        'backGuard': backGuard,
         'maxRecordsMb': maxRecordsMb,
         'recordStack': recordStack,
         'recordBase64': recordBase64,
@@ -158,6 +163,7 @@ class Settings {
     bool? autoAttachSubprocess,
     bool? prelude,
     bool? notifyOnInjectSuccess,
+    bool? backGuard,
     int? maxRecordsMb,
     bool? recordStack,
     bool? recordBase64,
@@ -182,6 +188,7 @@ class Settings {
         autoAttachSubprocess: autoAttachSubprocess ?? this.autoAttachSubprocess,
         prelude: prelude ?? this.prelude,
         notifyOnInjectSuccess: notifyOnInjectSuccess ?? this.notifyOnInjectSuccess,
+        backGuard: backGuard ?? this.backGuard,
         maxRecordsMb: maxRecordsMb ?? this.maxRecordsMb,
         recordStack: recordStack ?? this.recordStack,
         recordBase64: recordBase64 ?? this.recordBase64,
