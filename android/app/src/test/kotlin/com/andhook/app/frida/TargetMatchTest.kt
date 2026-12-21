@@ -1,6 +1,7 @@
 package com.andhook.app.frida
 
 import com.andhook.app.core.frida.ProcessMatch
+import com.andhook.app.core.frida.RuntimeManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,5 +35,51 @@ class TargetMatchTest {
     @Test
     fun missingAppYieldsEmptyList() {
         assertTrue(ProcessMatch.match(procs, "com.not.running", includeSub = true).isEmpty())
+    }
+
+    @Test
+    fun renamedMainProcessMatchesByLabelAndUid() {
+        val entries = listOf(
+            RuntimeManager.ProcEntry(20655, "抖音", 10234),
+            RuntimeManager.ProcEntry(21584, "com.ss.android.ugc.aweme:sandboxed_process0", 99001),
+            RuntimeManager.ProcEntry(22000, "com.other.app", 10235),
+        )
+        assertEquals(
+            listOf(20655),
+            ProcessMatch.matchEntries(entries, "com.ss.android.ugc.aweme", includeSub = false, appUid = 10234, label = "抖音"),
+        )
+        // Isolated sandbox process uses a different uid and is not the main app process.
+        assertEquals(
+            listOf(20655),
+            ProcessMatch.matchEntries(entries, "com.ss.android.ugc.aweme", includeSub = true, appUid = 10234, label = "抖音"),
+        )
+    }
+
+    @Test
+    fun renamedProcessWithoutLabelStillMatchesByUid() {
+        val entries = listOf(
+            RuntimeManager.ProcEntry(300, "Douyin", 10234),
+            RuntimeManager.ProcEntry(301, "com.other", 10235),
+        )
+        assertEquals(
+            listOf(300),
+            ProcessMatch.matchEntries(entries, "com.ss.android.ugc.aweme", includeSub = false, appUid = 10234),
+        )
+    }
+
+    @Test
+    fun sameUidSubprocessOnlyIncludedWhenEnabled() {
+        val entries = listOf(
+            RuntimeManager.ProcEntry(20655, "抖音", 10234),
+            RuntimeManager.ProcEntry(20656, "com.ss.android.ugc.aweme:remote", 10234),
+        )
+        assertEquals(
+            listOf(20655),
+            ProcessMatch.matchEntries(entries, "com.ss.android.ugc.aweme", includeSub = false, appUid = 10234, label = "抖音"),
+        )
+        assertEquals(
+            listOf(20655, 20656),
+            ProcessMatch.matchEntries(entries, "com.ss.android.ugc.aweme", includeSub = true, appUid = 10234, label = "抖音"),
+        )
     }
 }

@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.9** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.10** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -92,7 +92,7 @@ Full transport, error codes, tool schemas and examples: [`docs/MCP.md`](docs/MCP
 
 ## Tests
 
-- **Kotlin** (`android/app/src/test`, 107 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export.
+- **Kotlin** (`android/app/src/test`, 110 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export / UID+label process matching for renamed app processes.
 - **Flutter** (`test`, 20 tests): model parsing, descriptor helpers, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action.
 
 ## License

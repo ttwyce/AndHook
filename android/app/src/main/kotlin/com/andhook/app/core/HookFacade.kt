@@ -499,8 +499,8 @@ class HookFacade(private val context: Context) {
 
     private fun appPid(pkg: String): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
-        val procs = runtime.listProcesses().map { it.pid to it.name }
-        val pids = ProcessMatch.match(procs, pkg, includeSub = true)
+        val procs = runtime.listProcesses()
+        val pids = ProcessMatch.matchEntries(procs, pkg, includeSub = true, runtime.appUid(pkg), appRepo.labelOf(pkg))
         return mapOf(
             "pkg" to pkg,
             "pids" to pids,
@@ -1132,20 +1132,24 @@ class HookFacade(private val context: Context) {
     private fun diagnosticsExport(): Map<String, Any?> {
         val now = System.currentTimeMillis()
         val procs = runCatching { runtime.listProcesses() }.getOrElse { emptyList() }
-        val pairs = procs.map { it.pid to it.name }
         val configs = configStore.listAppConfigs()
         val apps = configs.map { cfg ->
             val includeSub = settings.autoAttachSubprocess && cfg.autoAttachSubprocess
-            val pids = ProcessMatch.match(pairs, cfg.pkg, includeSub)
+            val appUid = runtime.appUid(cfg.pkg)
+            val label = cfg.appName.ifBlank { appRepo.labelOf(cfg.pkg) }
+            val pids = ProcessMatch.matchEntries(procs, cfg.pkg, includeSub, appUid, label)
             mapOf(
                 "pkg" to cfg.pkg,
                 "appName" to cfg.appName,
+                "appUid" to appUid,
                 "enabled" to cfg.enabled,
                 "autoAttach" to cfg.autoAttach,
                 "autoAttachSubprocess" to cfg.autoAttachSubprocess,
                 "processMatchIncludeSub" to includeSub,
                 "matchedPids" to pids,
-                "matchedProcesses" to procs.filter { it.pid in pids }.map { mapOf("pid" to it.pid, "name" to it.name) },
+                "matchedProcesses" to procs.filter { it.pid in pids }.map {
+                    mapOf("pid" to it.pid, "name" to it.name, "uid" to it.uid)
+                },
                 "runtime" to runtime.runtimeMap(cfg.pkg),
             )
         }
@@ -1158,7 +1162,7 @@ class HookFacade(private val context: Context) {
                 "matchedProcesses" to app["matchedProcesses"],
             )
         }
-        val processList = procs.takeLast(400).map { mapOf("pid" to it.pid, "name" to it.name) }
+        val processList = procs.takeLast(400).map { mapOf("pid" to it.pid, "name" to it.name, "uid" to it.uid) }
         val diagnostics = linkedMapOf<String, Any?>(
             "server" to runCatching { diagRun("server") }.getOrElse { mapOf("error" to (it.message ?: it.toString())) },
             "frida_version" to runCatching { diagRun("frida_version") }.getOrElse { mapOf("error" to (it.message ?: it.toString())) },
