@@ -68,7 +68,9 @@ object ScriptLog {
     }
 
     private fun parseSendObject(obj: JSONObject, data: ByteArray?): Parsed {
-        val type = obj.optString("type", "SEND").trim().ifBlank { "SEND" }.uppercase()
+        val rawType = obj.optString("type", "SEND").trim().ifBlank { "SEND" }
+        if (rawType.equals("__AH_READY", ignoreCase = true)) return parseReadyProbe(obj)
+        val type = rawType.uppercase()
         if (type == "NET") return Parsed(net = obj)
 
         val extra = JSONObject()
@@ -99,6 +101,17 @@ object ScriptLog {
             }
             LogDraft(normalizeLevel(obj.optString("level", "info")), message)
         } else null
+        return Parsed(record = rec, log = log)
+    }
+
+    /** Internal readiness probe emitted by the prelude and generated Hook script. */
+    private fun parseReadyProbe(obj: JSONObject): Parsed {
+        val stage = obj.optString("stage", "script").ifBlank { "script" }
+        val ok = obj.optBoolean("ok", true)
+        val detail = valueText(obj.opt("detail")).ifBlank { if (ok) "ok" else "failed" }
+        val text = "[AndHook] $stage: $detail"
+        val log = LogDraft(if (ok) "info" else "error", text)
+        val rec = if (ok) null else Record(type = "ERROR", subType = "ready", result = detail)
         return Parsed(record = rec, log = log)
     }
 

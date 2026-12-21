@@ -1085,7 +1085,11 @@ class HookFacade(private val context: Context) {
                 val emb = serverManager.embedded
                 items.add(mapOf("name" to "injectMode", "ok" to true, "detail" to info.mode))
                 items.add(mapOf("name" to "connected", "ok" to info.connected, "detail" to "${info.activeAddress.ifBlank { serverManager.currentAddress() }} ${info.lastError}".trim()))
-                items.add(mapOf("name" to "embedded", "ok" to emb.running, "detail" to if (emb.running) "pid=${emb.pid} port=${emb.port}" else emb.lastError.ifBlank { "未运行" }))
+                if (info.mode == "embedded") {
+                    items.add(mapOf("name" to "embedded", "ok" to emb.running, "detail" to if (emb.running) "pid=${emb.pid} port=${emb.port}" else emb.lastError.ifBlank { "未运行" }))
+                } else {
+                    items.add(mapOf("name" to "embedded", "ok" to true, "detail" to if (emb.running) "running (unused in external mode)" else "not used in external mode"))
+                }
                 items.add(mapOf("name" to "clientVersion", "ok" to info.clientVersion.isNotBlank(), "detail" to info.clientVersion))
             }
             "su" -> {
@@ -1100,10 +1104,17 @@ class HookFacade(private val context: Context) {
             "frida_version" -> {
                 val client = runCatching { engine.clientVersion() }.getOrDefault("")
                 val server = serverManager.serverInfo.version
+                val connected = serverManager.serverInfo.connected
                 items.add(mapOf("name" to "client", "ok" to client.isNotBlank(), "detail" to client))
-                items.add(mapOf("name" to "server", "ok" to server.isNotBlank(), "detail" to server))
-                items.add(mapOf("name" to "compatible", "ok" to (client.isNotBlank() && server.isNotBlank() && FridaCompat.isCompatible(client, server)), "detail" to "major versions must match"))
-                items.add(mapOf("name" to "native", "ok" to com.andhook.app.core.frida.FridaNative.isAvailable(), "detail" to com.andhook.app.core.frida.FridaNative.lastError()))
+                if (server.isNotBlank()) {
+                    items.add(mapOf("name" to "server", "ok" to true, "detail" to server))
+                    items.add(mapOf("name" to "compatible", "ok" to (client.isNotBlank() && FridaCompat.isCompatible(client, server)), "detail" to "major versions must match"))
+                } else {
+                    items.add(mapOf("name" to "server", "ok" to connected, "detail" to if (connected) "version not reported by server" else "not connected"))
+                    items.add(mapOf("name" to "compatible", "ok" to (connected && client.isNotBlank()), "detail" to "server version unavailable; compatibility check skipped"))
+                }
+                val nativeAvailable = com.andhook.app.core.frida.FridaNative.isAvailable()
+                items.add(mapOf("name" to "native", "ok" to nativeAvailable, "detail" to if (nativeAvailable) "available" else (com.andhook.app.core.frida.FridaNative.loadError() ?: "unavailable")))
             }
             "conflicts" -> {
                 val procs = runCatching { runtime.listProcesses() }.getOrDefault(emptyList())
@@ -1146,6 +1157,8 @@ class HookFacade(private val context: Context) {
                 "autoAttach" to cfg.autoAttach,
                 "autoAttachSubprocess" to cfg.autoAttachSubprocess,
                 "processMatchIncludeSub" to includeSub,
+                "hooks" to cfg.hooks.map { it.toJson().toMap() },
+                "extensionKeys" to cfg.extensions.keys().asSequence().toList(),
                 "matchedPids" to pids,
                 "matchedProcesses" to procs.filter { it.pid in pids }.map {
                     mapOf("pid" to it.pid, "name" to it.name, "uid" to it.uid)

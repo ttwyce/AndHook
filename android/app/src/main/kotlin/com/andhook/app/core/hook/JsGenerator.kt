@@ -18,6 +18,7 @@ object JsGenerator {
         sb.append(PROLOGUE).append('\n')
         sb.append("  if (typeof Java === 'undefined') {\n")
         sb.append("    console.log('[AndHook] Java bridge unavailable — enable prelude (frida-java-bridge)');\n")
+        sb.append("    try { send({ type: '__AH_READY', stage: 'generated', ok: false, detail: 'Java bridge unavailable — enable prelude' }); } catch (e) {}\n")
         sb.append("    return;\n")
         sb.append("  }\n")
         sb.append("  Java.perform(function () {\n")
@@ -25,6 +26,9 @@ object JsGenerator {
             val body = generateHookBody(index, cfg)
             if (body != null) sb.append(body)
         }
+        sb.append("    try { send({ type: '__AH_READY', stage: 'generated', ok: __ahFailed === 0, detail: 'hooks installed ' + __ahInstalled + '/' + ")
+            .append(enabled.size)
+            .append(" + (__ahFailed > 0 ? ' (failed ' + __ahFailed + ')' : '') }); } catch (e) {}\n")
         sb.append("  });\n")
         sb.append("})();\n")
         return sb.toString()
@@ -227,6 +231,8 @@ object JsGenerator {
 (function () {
   'use strict';
   var __ahCache = {};
+  var __ahInstalled = 0;
+  var __ahFailed = 0;
   function __ah_emptyList() {
     try { return Java.use('java.util.ArrayList').${'$'}new(); } catch (e) { return []; }
   }
@@ -274,7 +280,8 @@ object JsGenerator {
     return obj;
   }
   function __ah_install(i, desc, fn) {
-    try { fn(); } catch (e) {
+    try { fn(); __ahInstalled++; } catch (e) {
+      __ahFailed++;
       console.log('[AndHook] hook #' + i + ' failed: ' + e);
       try { send({ type: 'ERROR', subType: 'hook_install', desc: desc, result: String(e) }); } catch (_) {}
     }
@@ -298,26 +305,31 @@ object JsGenerator {
       for (var i = 0; i < want.length; i++) { if (want[i] !== actual[i]) return false; }
       return true;
     }
+    var matched = 0;
     function install(m, name) {
-      try { installer(m, name); } catch (e) { console.log('[AndHook] install ' + name + ' failed: ' + e); }
+      matched++;
+      installer(m, name);
     }
     if (methodName === '*') {
       var jms = C.class.getDeclaredMethods();
       for (var i = 0; i < jms.length; i++) {
         var nm = String(jms[i].getName());
-        var ovs = C[nm].overloads;
+        var holder0 = C[nm];
+        if (holder0 === undefined) continue;
+        var ovs = holder0.overloads;
         for (var j = 0; j < ovs.length; j++) {
           if (match(typesOf(ovs[j]))) install(ovs[j], nm);
         }
       }
-      return;
+    } else {
+      var holder = C[methodName];
+      if (holder === undefined) throw new Error('method not found: ' + methodName);
+      var list = holder.overloads;
+      for (var k = 0; k < list.length; k++) {
+        if (match(typesOf(list[k]))) install(list[k], methodName === '${'$'}init' ? '<init>' : methodName);
+      }
     }
-    var holder = C[methodName];
-    if (holder === undefined) throw new Error('method not found: ' + methodName);
-    var list = holder.overloads;
-    for (var k = 0; k < list.length; k++) {
-      if (match(typesOf(list[k]))) install(list[k], methodName === '${'$'}init' ? '<init>' : methodName);
-    }
+    if (matched === 0) throw new Error('no matching overload: ' + methodName + '(' + (params || '') + ')');
   }
 """.trimIndent()
 }

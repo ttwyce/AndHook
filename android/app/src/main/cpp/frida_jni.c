@@ -41,7 +41,6 @@ static jmethodID g_on_message = NULL;  /* (J[B[B)V */
 static jmethodID g_on_detached = NULL; /* (JI[B)V */
 
 static FridaDeviceManager *g_manager = NULL;
-static GMainLoop *g_loop = NULL;
 static gboolean g_inited = FALSE;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -211,22 +210,6 @@ static void ah_on_session_detached(FridaSession *session, FridaSessionDetachReas
 }
 
 /* ------------------------------------------------------------------ */
-/* Frida main loop thread                                              */
-/* ------------------------------------------------------------------ */
-
-static gpointer ah_main_loop_thread(gpointer data) {
-    (void) data;
-    GMainContext *ctx = frida_get_main_context();
-    if (ctx != NULL) g_main_context_push_thread_default(ctx);
-    GMainLoop *loop = g_main_loop_new(ctx, FALSE);
-    g_loop = loop;
-    AH_LOGI("frida main loop started");
-    g_main_loop_run(loop);
-    g_main_loop_unref(loop);
-    return NULL;
-}
-
-/* ------------------------------------------------------------------ */
 /* Lookup helpers (caller holds g_lock)                                */
 /* ------------------------------------------------------------------ */
 
@@ -276,10 +259,10 @@ JNIEXPORT jstring JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeInit
         g_next_device_id = 1;
         g_next_session_id = 1;
         g_next_script_id = 1;
-        GThread *thread = g_thread_new("andhook-frida-loop", ah_main_loop_thread, NULL);
-        if (thread != NULL) g_thread_unref(thread);
-        int spins = 0;
-        while (g_loop == NULL && spins++ < 2000) g_usleep(1000);
+        /* frida_init() with FRIDA_RUNTIME_OTHER already runs its own main loop
+         * thread on frida_get_main_context(). Do not start a second loop here:
+         * competing loops can stall script timers and signal delivery (e.g.
+         * Java.perform's async bridge setup). */
     }
     (void) clazz;
     if (g_native_class == NULL) {
@@ -650,7 +633,6 @@ JNIEXPORT jlong JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeCreate
 
     FridaScriptOptions *options = frida_script_options_new();
     frida_script_options_set_name(options, name != NULL ? name : "andhook");
-    frida_script_options_set_runtime(options, FRIDA_SCRIPT_RUNTIME_QJS);
 
     GError *error = NULL;
     FridaScript *script = frida_session_create_script_sync(session, source, options, NULL, &error);

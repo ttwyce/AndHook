@@ -313,6 +313,12 @@ class ScriptManager(filesDir: File, private val assets: AssetManager? = null) {
         return text
     }
 
+    /** Prepends the Java bridge prelude (when present) plus a one-line readiness probe. */
+    fun compose(prelude: String, code: String): String {
+        if (prelude.isEmpty()) return code
+        return prelude + "\n;\n" + PRELUDE_PROBE + "\n;\n" + code
+    }
+
     /** Enabled user scripts, each prefixed with the prelude when [preludeEnabled]. */
     @Synchronized
     fun bundles(pkg: String, preludeEnabled: Boolean): List<Bundle> {
@@ -322,8 +328,14 @@ class ScriptManager(filesDir: File, private val assets: AssetManager? = null) {
             val f = File(dir, name)
             if (!f.isFile) return@mapNotNull null
             val code = runCatching { f.readText() }.getOrNull() ?: return@mapNotNull null
-            Bundle(name, if (prelude.isNotEmpty()) prelude + "\n;\n" + code else code)
+            Bundle(name, compose(prelude, code))
         }
+    }
+
+    companion object {
+        /** Emits a diagnostic line so exported logs show whether the Java bridge actually initialized. */
+        const val PRELUDE_PROBE: String =
+            "try { send({ type: '__AH_READY', stage: 'prelude', ok: typeof Java !== 'undefined', detail: (typeof Java !== 'undefined' ? 'Java bridge ready' : 'Java bridge unavailable') }); } catch (e) {}"
     }
 
     fun templates(): List<ScriptTemplates.Template> = ScriptTemplates.ALL

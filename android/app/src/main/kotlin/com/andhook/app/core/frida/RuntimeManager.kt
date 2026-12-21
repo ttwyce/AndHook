@@ -343,7 +343,7 @@ class RuntimeManager(
             val gen = runCatching { generatedSource(cfg) }.getOrNull().orEmpty()
             if (gen.isNotBlank()) {
                 val prelude = if (settings.prelude) scriptManager.prelude() else ""
-                out.add(Bundle(ScriptNames.GENERATED, if (prelude.isNotEmpty()) prelude + "\n;\n" + gen else gen))
+                out.add(Bundle(ScriptNames.GENERATED, scriptManager.compose(prelude, gen)))
             }
         }
         return out
@@ -442,8 +442,75 @@ class RuntimeManager(
     fun relaunch(pkg: String): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         detach(pkg, "relaunch")
+        val deviceId = runCatching { server.ensureConnected() }.getOrNull()
+        if (deviceId != null) {
+            val pid = try {
+                launchSuspended(pkg, deviceId)
+            } catch (t: Throwable) {
+                engineLog.warn(
+                    "spawn launch unavailable for $pkg: ${t.message ?: t.javaClass.simpleName}; falling back to root launch",
+                    pkg,
+                )
+                0
+            }
+            if (pid > 0) return injectSpawnedAndResume(pkg, deviceId, pid)
+        }
         relaunchInternal(pkg)
-        return mapOf("ok" to true, "pkg" to pkg)
+        return mapOf("ok" to true, "pkg" to pkg, "spawn" to false)
+    }
+
+    /** Force-stops [pkg] and asks frida-server to launch it suspended (same flow as `frida -f`). */
+    private fun launchSuspended(pkg: String, deviceId: Long): Int {
+        if (su.isRootAvailable()) {
+            su.run(RootCommands.forceStop(pkg), timeoutSec = 10)
+            runCatching { Thread.sleep(250) }
+        }
+        return engine.spawn(deviceId, pkg)
+    }
+
+    /** Attaches and loads scripts into a suspended spawned process, then resumes it. */
+    private fun injectSpawnedAndResume(pkg: String, deviceId: Long, pid: Int): Map<String, Any?> {
+        val rt = runtimes.getOrPut(pkg) { AppRuntime(pkg) }
+        rt.lastError = ""
+        var sid = -1L
+        var error: String? = null
+        try {
+            sid = engine.attach(deviceId, pid)
+            val session = SessionState(pkg, pid, sid)
+            rt.sessions[pid] = session
+            rt.mainPid = pid
+            sessionIndex[sid] = pkg
+            val failures = loadScripts(rt, session, null)
+            if (failures > 0 && session.scripts.isEmpty() && hasBundles(pkg)) {
+                error = "全部脚本加载失败"
+            }
+        } catch (t: Throwable) {
+            error = (t as? CoreException)?.message ?: t.message ?: "attach failed"
+        }
+        // Always let the app run, even if attaching or script loading failed.
+        try {
+            engine.resume(deviceId, pid)
+        } catch (t: Throwable) {
+            engineLog.warn("resume $pkg pid=$pid failed: ${t.message}", pkg)
+            if (error == null) error = "resume failed: ${t.message ?: "unknown"}"
+        }
+        if (error != null) {
+            if (sid >= 0) cleanupSession(rt, sid, detachNative = true)
+            rt.lastError = error
+            engineLog.error("spawn attach $pkg pid=$pid failed: $error", pkg)
+            fuse.recordFailure(pkg, error, System.currentTimeMillis())
+            onStatusChanged()
+            throw CoreException("ATTACH_FAILED", error, attachHint(error))
+        }
+        fuse.recordSuccess(pkg)
+        backoffs.remove(pkg)
+        rt.lastError = ""
+        engineLog.info(
+            "spawned $pkg pid=$pid and injected before resume (${rt.sessions.size} session(s), ${rt.scriptCount} script(s)) [spawn]",
+            pkg,
+        )
+        onStatusChanged()
+        return mapOf("ok" to true, "pkg" to pkg, "pid" to pid, "spawn" to true)
     }
 
     private fun relaunchInternal(pkg: String) {

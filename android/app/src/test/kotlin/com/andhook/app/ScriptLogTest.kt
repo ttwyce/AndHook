@@ -103,4 +103,19 @@ class ScriptLogTest {
         assertEquals("info", junk.log?.level)
         assertEquals("not json at all", junk.log?.message)
     }
+
+    @Test
+    fun readyProbeLogsWithoutRecordAndFailureCreatesErrorRecord() {
+        val ok = ScriptLog.parse("""{"type":"send","payload":{"type":"__AH_READY","stage":"generated","ok":true,"detail":"hooks installed 2/2"}}""")
+        assertNull(ok.record)
+        assertEquals("info", ok.log?.level)
+        assertTrue(ok.log!!.message.contains("hooks installed 2/2"))
+
+        val bad = ScriptLog.parse("""{"type":"send","payload":{"type":"__AH_READY","stage":"generated","ok":false,"detail":"no matching overload: f(java.lang.String)"}}""")
+        assertEquals("error", bad.log?.level)
+        val rec = bad.record!!
+        assertEquals("ERROR", rec.type)
+        assertEquals("ready", rec.subType)
+        assertTrue(rec.result.contains("no matching overload"))
+    }
 }
