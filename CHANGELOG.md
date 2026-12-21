@@ -2,6 +2,14 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.10] — 2026-12-21
+
+### Fixed
+
+- **“等待进程” on apps that rename their main process**: target app process matching only compared names (`pkg` / `pkg:*`). On Android 16 some apps (observed with Douyin `com.ss.android.ugc.aweme`) expose their main process as the app label (`抖音`) while the only package-prefixed entry is an isolated `com.ss.android.ugc.aweme:sandboxed_process0`; the watcher therefore found zero target pids and stayed on “等待进程”. Process entries now carry `/proc/<pid>/status` UID, and `ProcessMatch.matchEntries` falls back to matching the app's package UID (then app label) when no exact package-name main process exists; isolated subprocesses with a different UID are ignored. Used by `TargetWatcher`, `RuntimeManager.attach()`, `appPid`, and diagnostics export.
+- Diagnostics export now includes each process's UID and the target app UID/matched processes for easier remote diagnosis.
+- Bumped app/MCP version strings to `0.2.10` (`pubspec.yaml` 0.2.10+12). Added 3 Kotlin tests for UID/label matching (110 Kotlin tests total).
+
 ## [0.2.9] — 2026-12-21
 
 ### Changed
@@ -103,6 +111,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.10]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.10
 [0.2.9]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.9
 [0.2.8]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.8
 [0.2.7]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.7

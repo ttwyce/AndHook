@@ -21,6 +21,50 @@ object ProcessMatch {
         }
         return main.sorted() + sub.sorted()
     }
+
+    /**
+     * Name matching first, then a UID (and label) fallback for apps that rename
+     * their main process argv[0] (e.g. Douyin reports "抖音" instead of the package).
+     * Isolated `:sandboxed_process0` processes run under a different UID and are
+     * ignored.
+     */
+    fun matchEntries(
+        procs: List<RuntimeManager.ProcEntry>,
+        pkg: String,
+        includeSub: Boolean,
+        appUid: Int = -1,
+        label: String = "",
+    ): List<Int> {
+        val mainByName = procs.filter { it.name == pkg }.map { it.pid }.sorted()
+        if (mainByName.isNotEmpty()) {
+            val subByName = if (includeSub) {
+                procs.filter { it.name.startsWith("$pkg:") }.map { it.pid }.sorted()
+            } else {
+                emptyList()
+            }
+            return mainByName + subByName
+        }
+        val uidProcs = if (appUid > 0) procs.filter { it.uid == appUid } else emptyList()
+        val candidates = when {
+            uidProcs.isNotEmpty() -> uidProcs
+            label.isNotBlank() -> procs.filter { it.name == label }
+            else -> emptyList()
+        }
+        if (candidates.isEmpty()) {
+            return if (includeSub) procs.filter { it.name.startsWith("$pkg:") }.map { it.pid }.sorted() else emptyList()
+        }
+        val main = ArrayList<Int>()
+        val sub = ArrayList<Int>()
+        for (p in candidates) {
+            val subName = p.name.startsWith("$pkg:")
+            if (subName) {
+                if (includeSub) sub.add(p.pid)
+            } else {
+                main.add(p.pid)
+            }
+        }
+        return main.sorted() + sub.sorted()
+    }
 }
 
 /**
@@ -77,7 +121,6 @@ class TargetWatcher(
         if (apps.isEmpty()) return
         val procs = runtime.listProcesses()
         if (procs.isEmpty()) return
-        val pairs = procs.map { it.pid to it.name }
         val alivePids = procs.map { it.pid }.toSet()
         val now = System.currentTimeMillis()
 
@@ -95,7 +138,7 @@ class TargetWatcher(
             if (!cfg.autoAttach) continue
             if (fuse.isFused(pkg)) continue
             val includeSub = settings.autoAttachSubprocess && cfg.autoAttachSubprocess
-            val pids = ProcessMatch.match(pairs, pkg, includeSub)
+            val pids = ProcessMatch.matchEntries(procs, pkg, includeSub, runtime.appUid(pkg), cfg.appName)
             if (pids.isEmpty()) continue
             val attached = runtime.sessionPids(pkg)
             val missing = pids.filter { it !in attached }

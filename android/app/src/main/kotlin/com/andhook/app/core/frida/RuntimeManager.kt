@@ -63,7 +63,7 @@ class RuntimeManager(
 
     data class Bundle(val name: String, val source: String)
 
-    data class ProcEntry(val pid: Int, val name: String)
+    data class ProcEntry(val pid: Int, val name: String, val uid: Int = -1)
 
     class Backoff(var failures: Int = 0, var nextAttemptAt: Long = 0L)
 
@@ -184,7 +184,7 @@ class RuntimeManager(
         val deviceId = server.ensureConnected()
         val includeSub = settings.autoAttachSubprocess && (cfg?.autoAttachSubprocess == true)
         val procs = listProcesses()
-        val pids = ProcessMatch.match(procs.map { it.pid to it.name }, pkg, includeSub)
+        val pids = ProcessMatch.matchEntries(procs, pkg, includeSub, appUid(pkg), targetLabel(pkg))
         if (pids.isEmpty()) {
             throw CoreException("APP_NOT_RUNNING", "$pkg 未在运行", "请先启动目标应用，或在详情页点击“重启应用”")
         }
@@ -569,7 +569,9 @@ class RuntimeManager(
         val info = server.serverInfo
         if (info.connected && info.deviceId >= 0) {
             val fromFrida = runCatching {
-                engine.enumerateProcesses(info.deviceId).map { ProcEntry(it.pid, it.name) }
+                engine.enumerateProcesses(info.deviceId).map {
+                    ProcEntry(it.pid, it.name, readProcUid(it.pid.toString()))
+                }
             }.getOrNull()
             if (!fromFrida.isNullOrEmpty()) return fromFrida
         }
@@ -584,9 +586,28 @@ class RuntimeManager(
             val bytes = runCatching { File("/proc/$n/cmdline").readBytes() }.getOrNull() ?: continue
             if (bytes.isEmpty()) continue
             val name = String(bytes, Charsets.UTF_8).substringBefore('\u0000').trim()
-            if (name.isNotEmpty()) out.add(ProcEntry(pid, name))
+            if (name.isNotEmpty()) out.add(ProcEntry(pid, name, readProcUid(n)))
         }
         return out
+    }
+
+    private fun readProcUid(pid: String): Int {
+        val status = runCatching { File("/proc/$pid/status").readText() }.getOrNull() ?: return -1
+        val line = status.lineSequence().firstOrNull { it.startsWith("Uid:") } ?: return -1
+        return line.trim().split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: -1
+    }
+
+    /** Application UID for [pkg] (used to match processes that renamed their argv[0]). */
+    fun appUid(pkg: String): Int = runCatching {
+        context.packageManager.getApplicationInfo(pkg, 0).uid
+    }.getOrDefault(-1)
+
+    private fun targetLabel(pkg: String): String {
+        configStore.getAppConfig(pkg)?.appName?.takeIf { it.isNotBlank() }?.let { return it }
+        return runCatching {
+            val pm = context.packageManager
+            pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString()
+        }.getOrDefault("")
     }
 
     /** Heuristic: stopped/traced processes are very likely frozen by the cgroup freezer. */
