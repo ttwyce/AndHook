@@ -96,7 +96,21 @@ typedef struct {
     pthread_cond_t cond;
     gboolean finished;
     guint timeout_sec;
+    int refs;
 } AhCallTimeout;
+
+static void ah_call_timeout_release(AhCallTimeout *t) {
+    gboolean destroy = FALSE;
+    pthread_mutex_lock(&t->lock);
+    t->refs--;
+    if (t->refs <= 0) destroy = TRUE;
+    pthread_mutex_unlock(&t->lock);
+    if (destroy) {
+        pthread_cond_destroy(&t->cond);
+        pthread_mutex_destroy(&t->lock);
+        free(t);
+    }
+}
 
 static void *ah_call_timeout_thread(void *data) {
     AhCallTimeout *t = (AhCallTimeout *) data;
@@ -113,9 +127,7 @@ static void *ah_call_timeout_thread(void *data) {
     }
     pthread_mutex_unlock(&t->lock);
     g_object_unref(t->cancellable);
-    pthread_cond_destroy(&t->cond);
-    pthread_mutex_destroy(&t->lock);
-    free(t);
+    ah_call_timeout_release(t);
     return NULL;
 }
 
@@ -124,6 +136,7 @@ static AhCallTimeout *ah_call_timeout_start(GCancellable *cancellable, guint tim
     if (t == NULL) return NULL;
     t->cancellable = g_object_ref(cancellable);
     t->timeout_sec = timeout_sec;
+    t->refs = 2; /* caller + timer thread */
     pthread_mutex_init(&t->lock, NULL);
     pthread_cond_init(&t->cond, NULL);
     pthread_t thread;
@@ -144,6 +157,7 @@ static void ah_call_timeout_stop(AhCallTimeout *t) {
     t->finished = TRUE;
     pthread_cond_signal(&t->cond);
     pthread_mutex_unlock(&t->lock);
+    ah_call_timeout_release(t);
 }
 
 /* ------------------------------------------------------------------ */
