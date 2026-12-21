@@ -2,6 +2,13 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.7] — 2026-12-21
+
+### Fixed
+
+- **Every update required uninstalling the old version**: CI had no signing secrets, so each release fell back to the GitHub runner's ephemeral debug keystore (`No signing secrets provided; falling back to debug signing.`). Every build therefore had a different signing certificate, and Android rejected in-place updates (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). Generated a persistent project release keystore (RSA 2048, alias `andhook`, valid ~27 years), stored it in GitHub Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_STORE_PASSWORD`), and added a CI step to print the APK signer certificate. v0.2.7 and later are signed with the same release key, so future versions install directly over older ones. One final uninstall of a pre-0.2.7 build is required to switch from the old debug signature to the release signature.
+- Bumped app/MCP version strings to `0.2.7` (`pubspec.yaml` 0.2.7+9).
+
 ## [0.2.6] — 2026-12-21
 
 ### Fixed
@@ -77,6 +84,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.7]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.7
 [0.2.6]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.6
 [0.2.5]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.5
 [0.2.4]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.4

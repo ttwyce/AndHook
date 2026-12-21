@@ -89,6 +89,11 @@ jobs:
       - name: Build release APK
         run: flutter build apk --release --target-platform android-arm64
 
+      - name: Print APK signer certificate
+        run: |
+          set -euo pipefail
+          keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk | sed -n '1,12p'
+
       - name: Package artifact
         run: |
           set -euo pipefail
