@@ -82,6 +82,8 @@ class _FakeBridge implements CoreBridge {
         return {'apps': reverseApps ? apps.reversed.toList() : apps};
       case 'appSetEnabled':
         return {'ok': true};
+      case 'appSetAutoDexDump':
+        return {'ok': true};
       case 'appGet':
         return {
           'pkg': 'com.demo.one',
@@ -95,6 +97,7 @@ class _FakeBridge implements CoreBridge {
             'autoAttachSubprocess': false,
             'injectDelaySec': 3,
             'processFilter': 'com.demo.one:push',
+            'autoDexDump': false,
           },
           'runtime': {'injected': false, 'pid': 0, 'fuse': false, 'lastError': ''},
         };
@@ -178,6 +181,7 @@ class _FakeBridge implements CoreBridge {
               'totalBytes': 2048,
               'packer': 'bangcle',
               'packerLabel': '梆梆加固企业版',
+              'source': 'auto',
               'stats': {'ranges': 12, 'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576},
               'dexes': [
                 {'file': 'dex_1.dex', 'size': 2048, 'md5': 'abcdef0123456789', 'classes': 2, 'methods': 4, 'address': '0x1000', 'shell': true, 'stubMethods': 3},
@@ -474,6 +478,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.lastArgs['appSetInjectTiming']?['delaySec'], 5);
     expect(bridge.lastArgs['appSetInjectTiming']?['processFilter'], 'com.demo.one:*');
+
+    // Auto dex dump switch calls appSetAutoDexDump with the target pkg.
+    await tester.tap(find.byType(Switch).first);
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['appSetAutoDexDump']?['pkg'], 'com.demo.one');
+    expect(bridge.lastArgs['appSetAutoDexDump']?['autoDexDump'], isTrue);
   });
 
 
@@ -591,6 +601,8 @@ void main() {
     expect(find.text('娜迦'), findsOneWidget);
     expect(find.text('自研/其他'), findsOneWidget);
     expect(find.text('批次 b123abc'), findsOneWidget);
+    expect(find.text('自动脱壳'), findsWidgets);
+    expect(bridge.calls.where((c) => c == 'appGet').length, greaterThanOrEqualTo(1));
     expect(find.text('dex_1.dex'), findsOneWidget);
     expect(find.textContaining('2 类 · 4 方法'), findsOneWidget);
     expect(find.textContaining('md5 abcdef01'), findsOneWidget);

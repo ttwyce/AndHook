@@ -79,6 +79,7 @@ data class Settings(
     var autoRelaunch: Boolean = false,
     var spawnRelaunch: Boolean = false,
     var autoAttachSubprocess: Boolean = false,
+    var autoDexDumpDefault: Boolean = false,
     var prelude: Boolean = true,
     var notifyOnInjectSuccess: Boolean = true,
     var backGuard: Boolean = true,
@@ -112,6 +113,7 @@ data class Settings(
         o.put("autoRelaunch", autoRelaunch)
         o.put("spawnRelaunch", spawnRelaunch)
         o.put("autoAttachSubprocess", autoAttachSubprocess)
+        o.put("autoDexDumpDefault", autoDexDumpDefault)
         o.put("prelude", prelude)
         o.put("notifyOnInjectSuccess", notifyOnInjectSuccess)
         o.put("backGuard", backGuard)
@@ -143,7 +145,7 @@ data class Settings(
     companion object {
         private val KNOWN = setOf(
             "injectMode", "host", "port", "embeddedPort", "autostart", "autoAttach",
-            "autoRelaunch", "spawnRelaunch", "autoAttachSubprocess", "prelude", "notifyOnInjectSuccess", "backGuard", "maxRecordsMb",
+            "autoRelaunch", "spawnRelaunch", "autoAttachSubprocess", "autoDexDumpDefault", "prelude", "notifyOnInjectSuccess", "backGuard", "maxRecordsMb",
             "recordStack", "recordBase64", "recordHex", "redact", "fuseThreshold",
             "mcpEnabled", "mcpPort", "mcpLan", "mcpToken", "theme", "locale",
         )
@@ -166,6 +168,7 @@ data class Settings(
                 autoRelaunch = o.bool("autoRelaunch", d.autoRelaunch),
                 spawnRelaunch = o.bool("spawnRelaunch", d.spawnRelaunch),
                 autoAttachSubprocess = o.bool("autoAttachSubprocess", d.autoAttachSubprocess),
+                autoDexDumpDefault = o.bool("autoDexDumpDefault", d.autoDexDumpDefault),
                 prelude = o.bool("prelude", d.prelude),
                 notifyOnInjectSuccess = o.bool("notifyOnInjectSuccess", d.notifyOnInjectSuccess),
                 backGuard = o.bool("backGuard", d.backGuard),
@@ -226,6 +229,8 @@ data class AppConfig(
     var injectDelaySec: Int = 0,
     /** Comma-separated process names (globs with `*` allowed); empty = default package matching. */
     var processFilter: String = "",
+    /** Run one automatic dex dump right after this app is successfully injected (default off). */
+    var autoDexDump: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("pkg", pkg)
@@ -240,6 +245,7 @@ data class AppConfig(
         put("updatedAt", updatedAt)
         put("injectDelaySec", injectDelaySec)
         put("processFilter", processFilter)
+        put("autoDexDump", autoDexDump)
     }
 
     companion object {
@@ -261,6 +267,7 @@ data class AppConfig(
                 updatedAt = o.long("updatedAt", 0L),
                 injectDelaySec = InjectTimingRules.normalizeDelay(o.int("injectDelaySec", 0)),
                 processFilter = InjectTimingRules.normalizeFilter(o.str("processFilter")),
+                autoDexDump = o.bool("autoDexDump", false),
             )
         }
     }

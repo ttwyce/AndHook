@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -59,6 +60,12 @@ class HookFacade(private val context: Context) {
 
     @Volatile
     var settings: Settings = configStore.loadSettings()
+
+    private val autoDexExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "andhook-auto-dex").apply { isDaemon = true }
+    }
+    private val autoDexDumped = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val dexDumpRunning = AtomicBoolean(false)
 
     val engine = FridaEngine { msg -> engineLog.info(msg) }
     val su = SuManager { msg -> engineLog.info(msg) }
@@ -115,6 +122,7 @@ class HookFacade(private val context: Context) {
                     "ts" to System.currentTimeMillis(),
                 ),
             )
+            scheduleAutoDexDump(pkg, pid)
         },
     )
 
@@ -176,6 +184,7 @@ class HookFacade(private val context: Context) {
         runCatching { runtime.resetSessions("service stopped") }
         runCatching { serverManager.stopEmbedded() }
         executor.shutdownNow()
+        runCatching { autoDexExecutor.shutdownNow() }
         runCatching { recordSink.close() }
         engineLog.info("HookFacade closed")
     }
@@ -277,6 +286,19 @@ class HookFacade(private val context: Context) {
             a.str("pkg"), a.bool("autoAttach", true),
             if (a.has("autoAttachSubprocess")) a.bool("autoAttachSubprocess") else null,
         )
+        "appSetAutoDexDump" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            val enabled = if (a.has("autoDexDump")) a.bool("autoDexDump", false) else a.bool("enabled", false)
+            val result = runtime.setAppAutoDexDump(pkg, enabled)
+            if (enabled) {
+                val rt = runtime.runtimeMap(pkg)
+                val pid = (rt["pid"] as? Number)?.toInt() ?: 0
+                if (rt["injected"] == true && pid > 0) scheduleAutoDexDump(pkg, pid)
+            }
+            emitStatus()
+            result
+        }
         "appSetInjectTiming" -> {
             val pkg = a.str("pkg")
             val current = configStore.getAppConfig(pkg)
@@ -504,6 +526,13 @@ class HookFacade(private val context: Context) {
 
     // ---- app helpers ----------------------------------------------------------
 
+    /** New app configs inherit the global "auto dex dump for new apps" default (off by default). */
+    private fun newAppConfig(pkg: String, label: String = ""): AppConfig = AppConfig(
+        pkg = pkg,
+        appName = label.ifBlank { appRepo.labelOf(pkg) }.ifBlank { pkg },
+        autoDexDump = settings.autoDexDumpDefault,
+    )
+
     private fun appListMaps(includeSystem: Boolean, limit: Int): List<Map<String, Any?>> {
         val configs = configStore.listAppConfigs().associateBy { it.pkg }
         val out = ArrayList<Map<String, Any?>>()
@@ -524,6 +553,7 @@ class HookFacade(private val context: Context) {
                     "autoAttachSubprocess" to (cfg?.autoAttachSubprocess ?: false),
                     "injectDelaySec" to (cfg?.injectDelaySec ?: 0),
                     "processFilter" to (cfg?.processFilter ?: ""),
+                    "autoDexDump" to (cfg?.autoDexDump ?: settings.autoDexDumpDefault),
                     "injected" to rt["injected"],
                     "pid" to rt["pid"],
                     "scriptCount" to rt["scriptCount"],
@@ -552,6 +582,7 @@ class HookFacade(private val context: Context) {
                     "autoAttachSubprocess" to cfg.autoAttachSubprocess,
                     "injectDelaySec" to cfg.injectDelaySec,
                     "processFilter" to cfg.processFilter,
+                    "autoDexDump" to cfg.autoDexDump,
                     "injected" to rt["injected"],
                     "pid" to rt["pid"],
                     "scriptCount" to rt["scriptCount"],
@@ -568,8 +599,7 @@ class HookFacade(private val context: Context) {
     private fun appGet(pkg: String): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         val label = appRepo.labelOf(pkg)
-        val cfg = configStore.getAppConfig(pkg)
-            ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+        val cfg = configStore.getAppConfig(pkg) ?: newAppConfig(pkg, label)
         val installed = appRepo.isInstalled(pkg)
         return mapOf(
             "pkg" to pkg,
@@ -604,7 +634,7 @@ class HookFacade(private val context: Context) {
     private fun cfgOrNew(pkg: String): AppConfig {
         requirePkg(pkg)
         val label = appRepo.labelOf(pkg)
-        return configStore.getAppConfig(pkg) ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+        return configStore.getAppConfig(pkg) ?: newAppConfig(pkg, label)
     }
 
     private fun saveCfgAndReload(pkg: String, cfg: AppConfig): Map<String, Any?> {
@@ -837,7 +867,7 @@ class HookFacade(private val context: Context) {
         appRepo.labelOf(pkg).takeIf { it.isNotBlank() }?.let { label ->
             val cfg = configStore.getAppConfig(pkg)
             if (cfg == null || cfg.appName.isBlank()) {
-                configStore.saveAppConfig((cfg ?: AppConfig(pkg = pkg)).copy(appName = label))
+                configStore.saveAppConfig((cfg ?: newAppConfig(pkg, label)).copy(appName = label))
             }
         }
         val status = runtime.scriptStatus(pkg, saved.name)
@@ -1051,42 +1081,110 @@ class HookFacade(private val context: Context) {
     private fun dexDumpRun(a: JSONObject): Map<String, Any?> {
         val pkg = a.str("pkg").trim()
         requirePkg(pkg)
+        val requested = a.str("packer").trim().ifBlank { com.andhook.app.core.frida.PackerProfiles.AUTO }
+        val timeoutMs = if (a.has("timeoutMs")) a.optLong("timeoutMs", -1L) else -1L
+        if (!dexDumpRunning.compareAndSet(false, true)) {
+            throw CoreException("DEX_DUMP_BUSY", "已有脱壳任务正在进行", "等待当前脱壳完成后重试")
+        }
+        try {
+            return runDexDumpForPkg(pkg, requested, timeoutMs, "manual")
+        } finally {
+            dexDumpRunning.set(false)
+        }
+    }
+
+    /**
+     * Auto dex dump after a successful injection. Runs at most once per pkg+pid,
+     * never retries on failure in a loop (next process start gets a new pid), and
+     * executes off the serial UI executor so the rest of the app stays responsive.
+     */
+    private fun scheduleAutoDexDump(pkg: String, pid: Int) {
+        val cfg = configStore.getAppConfig(pkg)
+        val enabled = cfg?.autoDexDump ?: settings.autoDexDumpDefault
+        if (!enabled) return
+        if (pid <= 0) return
+        val key = "$pkg:$pid"
+        if (!autoDexDumped.add(key)) {
+            engineLog.info("auto dex dump skipped: $key already handled")
+            return
+        }
+        if (!dexDumpRunning.compareAndSet(false, true)) {
+            engineLog.info("auto dex dump skipped: another dump is running ($key)")
+            return
+        }
+        engineLog.info("auto dex dump scheduled: $key (injected, source=auto, packer=auto)")
+        autoDexExecutor.execute {
+            try {
+                val saved = runDexDumpForPkg(pkg, com.andhook.app.core.frida.PackerProfiles.AUTO, -1L, "auto")
+                val count = saved["saved"] as? Int ?: 0
+                engineLog.info("auto dex dump finished: $key saved=$count")
+                eventBus.emit(
+                    "dexDump",
+                    mapOf(
+                        "pkg" to pkg, "pid" to pid, "source" to "auto",
+                        "ok" to (saved["ok"] == true), "saved" to count,
+                    ),
+                )
+            } catch (t: Throwable) {
+                val msg = (t.message ?: t.javaClass.simpleName).take(300)
+                engineLog.warn("auto dex dump failed: $key error=$msg", pkg)
+                eventBus.emit(
+                    "dexDump",
+                    mapOf(
+                        "pkg" to pkg, "pid" to pid, "source" to "auto",
+                        "ok" to false, "error" to msg,
+                    ),
+                )
+            } finally {
+                dexDumpRunning.set(false)
+                emitStatus()
+            }
+        }
+    }
+
+    private fun runDexDumpForPkg(
+        pkg: String,
+        requested: String,
+        timeoutMs: Long,
+        source: String,
+    ): Map<String, Any?> {
         val PP = com.andhook.app.core.frida.PackerProfiles
-        val requested = a.str("packer").trim().ifBlank { PP.AUTO }
         val apks = PP.installedApks(appContext, pkg)
         val detected = PP.detect(apks)
         val resolved = PP.resolveId(requested, detected)
         val defaultTimeout = if (resolved == PP.BANGCLE) 65_000L else 50_000L
-        val timeout = if (a.has("timeoutMs")) a.optLong("timeoutMs", defaultTimeout) else defaultTimeout
+        val timeout = if (timeoutMs > 0) timeoutMs else defaultTimeout
         engineLog.info(
-            "dex dump requested: $pkg packer=$requested resolved=$resolved" +
+            "dex dump requested: $pkg packer=$requested resolved=$resolved source=$source" +
                 (detected?.let { " detected=${it.label}" } ?: ""),
+            pkg,
         )
         val res = try {
             runtime.dumpDexMemory(pkg, timeout, resolved)
         } catch (t: Throwable) {
-            engineLog.error("dex dump failed before scan: $pkg error=${(t.message ?: t.javaClass.simpleName).take(300)}", pkg)
+            engineLog.error("dex dump failed before scan: $pkg source=$source error=${(t.message ?: t.javaClass.simpleName).take(300)}", pkg)
             throw t
         }
         val statsLine = com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)
         engineLog.info(
-            "dex dump scan: $pkg packer=$resolved ok=${res.ok} durationMs=${res.durationMs} files=${res.files.size} stats={$statsLine}" +
+            "dex dump scan: $pkg source=$source packer=$resolved ok=${res.ok} durationMs=${res.durationMs} files=${res.files.size} stats={$statsLine}" +
                 (if (res.error.isNotBlank()) " error=${res.error.take(300)}" else ""),
             pkg,
         )
         val saved = try {
-            dexDumpStore.saveDump(pkg, res)
+            dexDumpStore.saveDump(pkg, res, source)
         } catch (t: Throwable) {
             val hint = (t as? CoreException)?.hint ?: ""
-            engineLog.warn("dex dump failed: $pkg error=${(t.message ?: t.javaClass.simpleName).take(300)} hint=${hint.take(400)}", pkg)
+            engineLog.warn("dex dump failed: $pkg source=$source error=${(t.message ?: t.javaClass.simpleName).take(300)} hint=${hint.take(400)}", pkg)
             throw t
         }
         val count = saved["saved"] as? Int ?: 0
-        engineLog.info("dex dump finished: $pkg packer=$resolved saved=$count stats={${com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)}}", pkg)
+        engineLog.info("dex dump finished: $pkg source=$source packer=$resolved saved=$count stats={${com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)}}", pkg)
         return saved.toMutableMap().apply {
             put("packer", resolved)
             put("packerLabel", PP.labelFor(resolved, detected))
             put("detected", detected?.toMap())
+            put("source", source)
         }
     }
 

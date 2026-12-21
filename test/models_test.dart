@@ -14,6 +14,7 @@ void main() {
       expect(s.autoRelaunch, isFalse);
       expect(s.spawnRelaunch, isFalse);
       expect(s.autoAttachSubprocess, isFalse);
+      expect(s.autoDexDumpDefault, isFalse);
       expect(s.prelude, isTrue);
       expect(s.notifyOnInjectSuccess, isTrue);
       expect(s.backGuard, isTrue);
@@ -54,7 +55,7 @@ void main() {
 
     test('copyWith replaces only provided fields', () {
       final s = Settings.defaults();
-      final t = s.copyWith(port: 1234, mcpEnabled: false, notifyOnInjectSuccess: false, backGuard: false, spawnRelaunch: true);
+      final t = s.copyWith(port: 1234, mcpEnabled: false, notifyOnInjectSuccess: false, backGuard: false, spawnRelaunch: true, autoDexDumpDefault: true);
       expect(t.port, 1234);
       expect(t.mcpEnabled, isFalse);
       expect(t.notifyOnInjectSuccess, isFalse);
@@ -66,6 +67,9 @@ void main() {
       expect(Settings.fromJson(t.toJson()).backGuard, isFalse);
       expect(Settings.fromJson(t.toJson()).spawnRelaunch, isTrue);
       expect(Settings.fromJson({}).spawnRelaunch, isFalse);
+      expect(t.autoDexDumpDefault, isTrue);
+      expect(Settings.fromJson(t.toJson()).autoDexDumpDefault, isTrue);
+      expect(Settings.fromJson({}).autoDexDumpDefault, isFalse);
     });
   });
 
@@ -161,6 +165,8 @@ void main() {
       expect(again.autoAttach, isFalse);
       expect(again.injectDelaySec, 0);
       expect(again.processFilter, '');
+      expect(again.autoDexDump, isFalse);
+      expect(again.toJson()['autoDexDump'], isFalse);
     });
 
     test('inject timing fields round-trip and clamp delay', () {
@@ -180,6 +186,16 @@ void main() {
       expect(a.injectDelaySec, 300);
       final negative = AppConfig.fromJson({'pkg': 'p', 'injectDelaySec': -3});
       expect(negative.injectDelaySec, 0);
+    });
+
+    test('autoDexDump defaults off and round-trips', () {
+      final a = AppConfig.empty('com.demo', 'Demo');
+      expect(a.autoDexDump, isFalse);
+      expect(a.toJson()['autoDexDump'], isFalse);
+      final on = a.copyWith(autoDexDump: true);
+      expect(on.autoDexDump, isTrue);
+      expect(AppConfig.fromJson(on.toJson()).autoDexDump, isTrue);
+      expect(AppConfig.fromJson({'pkg': 'p', 'autoDexDump': true}).autoDexDump, isTrue);
     });
   });
 

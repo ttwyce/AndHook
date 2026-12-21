@@ -33,6 +33,7 @@ class AppConfig {
     this.autoAttachSubprocess = false,
     this.injectDelaySec = 0,
     this.processFilter = '',
+    this.autoDexDump = false,
   });
 
   final String pkg;
@@ -49,6 +50,8 @@ class AppConfig {
   final int injectDelaySec;
   /// Comma-separated process name patterns (supports `*`); empty = default package matching.
   final String processFilter;
+  /// Run one automatic dex dump right after a successful injection (default off).
+  final bool autoDexDump;
 
   factory AppConfig.empty(String pkg, String appName) => AppConfig(
         pkg: pkg,
@@ -83,6 +86,7 @@ class AppConfig {
             ? (json['injectDelaySec'] as num).toInt().clamp(0, 300)
             : 0,
         processFilter: json['processFilter'] is String ? json['processFilter'] as String : '',
+        autoDexDump: json['autoDexDump'] == true,
       );
 
   Map<String, dynamic> toJson() => {
@@ -98,6 +102,7 @@ class AppConfig {
         'updatedAt': updatedAt,
         'injectDelaySec': injectDelaySec,
         'processFilter': processFilter,
+        'autoDexDump': autoDexDump,
       };
 
   AppConfig copyWith({
@@ -112,6 +117,7 @@ class AppConfig {
     int? updatedAt,
     int? injectDelaySec,
     String? processFilter,
+    bool? autoDexDump,
   }) =>
       AppConfig(
         pkg: pkg,
@@ -126,5 +132,6 @@ class AppConfig {
         updatedAt: updatedAt ?? this.updatedAt,
         injectDelaySec: injectDelaySec ?? this.injectDelaySec,
         processFilter: processFilter ?? this.processFilter,
+        autoDexDump: autoDexDump ?? this.autoDexDump,
       );
 }

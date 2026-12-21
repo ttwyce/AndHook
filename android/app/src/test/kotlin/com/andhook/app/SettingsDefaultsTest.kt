@@ -20,6 +20,7 @@ class SettingsDefaultsTest {
         assertFalse(s.autoRelaunch)
         assertFalse(s.spawnRelaunch)
         assertFalse(s.autoAttachSubprocess)
+        assertFalse(s.autoDexDumpDefault)
         assertFalse(s.mcpEnabled)
         assertFalse(s.mcpLan)
         assertFalse(s.recordStack)
@@ -53,6 +54,14 @@ class SettingsDefaultsTest {
         val json = Settings().copy(backGuard = false).toJson()
         assertFalse(Settings.fromJson(json).backGuard)
         assertTrue(Settings.fromJson(JSONObject()).backGuard)
+    }
+
+    @Test
+    fun autoDexDumpDefaultSettingDefaultsOffAndRoundTrips() {
+        assertFalse(Settings().autoDexDumpDefault)
+        val json = Settings().copy(autoDexDumpDefault = true).toJson()
+        assertTrue(Settings.fromJson(json).autoDexDumpDefault)
+        assertFalse(Settings.fromJson(JSONObject()).autoDexDumpDefault)
     }
 
     @Test

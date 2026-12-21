@@ -104,6 +104,20 @@ object RootCommands {
     /** Launches the launcher activity of [pkg] (monkey is present on AOSP images). */
     fun launchApp(pkg: String): String = "monkey -p ${safePkg(pkg)} -c android.intent.category.LAUNCHER 1"
 
+    /**
+     * Full process table readable as root. Needed on Android 16 where an app uid
+     * cannot read other processes' /proc entries (hidepid) and Frida reports the
+     * app label instead of the package for renamed main processes.
+     * Format: PID PPID UID ARGS.
+     */
+    fun listProcesses(): String = "ps -A -o PID,PPID,UID,ARGS"
+
+    /** Fallback process table using comm/name when a toybox build lacks ARGS. */
+    fun listProcessesByName(): String = "ps -A -o PID,PPID,UID,NAME"
+
+    /** Last-resort default process table (`ps -A`), parsed by its PID/PPID/NAME header. */
+    fun listProcessesDefault(): String = "ps -A"
+
     /** Defense in depth: only strings produced by this object may reach `su -c`. */
     fun isAllowed(command: String): Boolean {
         if (command.isEmpty() || command.length > 512) return false
@@ -144,6 +158,9 @@ object RootCommands {
         Regex(esc("tail -n ") + "\\d{1,3} " + esc("$LOG_FILE")),
         Regex("am force-stop [A-Za-z0-9_.]+"),
         Regex("monkey -p [A-Za-z0-9_.]+ -c android\\.intent\\.category\\.LAUNCHER 1"),
+        Regex(esc("ps -A -o PID,PPID,UID,ARGS")),
+        Regex(esc("ps -A -o PID,PPID,UID,NAME")),
+        Regex(esc("ps -A")),
         freezeRegex("cat"),
         freezeRegex("echo 0 >"),
     )

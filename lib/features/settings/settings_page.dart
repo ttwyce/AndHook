@@ -10,7 +10,7 @@ import '../../core/models/models.dart';
 import '../../core/state/providers.dart';
 import '../../core/widgets/common.dart';
 
-const kAppVersion = '0.2.22';
+const kAppVersion = '0.2.23';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -243,6 +243,13 @@ class SettingsPage extends ConsumerWidget {
             title: Text(s.autoAttach),
             value: settings.autoAttach,
             onChanged: (v) => _patch(context, ref, (c) => c.copyWith(autoAttach: v)),
+          ),
+          SwitchListTile(
+            dense: true,
+            title: Text(s.t('新应用默认自动脱壳', 'Auto dex dump for new apps')),
+            subtitle: Text(s.t('默认关闭；仅对之后新增/启用的应用生效，已有应用保持不变', 'Off by default; applies to newly configured apps only')),
+            value: settings.autoDexDumpDefault,
+            onChanged: (v) => _patch(context, ref, (c) => c.copyWith(autoDexDumpDefault: v)),
           ),
           SwitchListTile(
             dense: true,

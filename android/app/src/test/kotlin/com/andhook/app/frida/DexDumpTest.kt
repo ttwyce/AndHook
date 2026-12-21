@@ -252,6 +252,48 @@ class DexDumpTest {
         assertEquals(0, (store.list("com.demo.one")["batches"] as List<*>).size)
     }
 
+    @Test fun storeMarksAutoDumpSourceAndDefaultsLegacyBatchesToManual() {
+        val root = tmpDir("store-src")
+        val export = tmpDir("export-src")
+        val store = DexDumpStore(root, export)
+        val tmp = tmpDir("save-src")
+        val dexBytes = buildDex()
+        val dexFile = File(tmp, "dex_1.dex").apply { writeBytes(dexBytes) }
+        val result = DexDumpCollector.DumpResult(
+            jobId = "j", pkg = "com.demo.one", pid = 42, ok = true, error = "",
+            durationMs = 123, stats = mapOf("saved" to 1),
+            files = listOf(DexDumpCollector.DumpFile(dexFile.absolutePath, dexBytes.size.toLong(),
+                DexDumpCollector.md5Hex(dexBytes), 2, 4, "0x1000")),
+            tempDir = tmp.absolutePath,
+        )
+        val saved = store.saveDump("com.demo.one", result, "auto")
+        assertEquals("auto", saved["source"])
+        val batch = saved["batch"] as Map<*, *>
+        assertEquals("auto", batch["source"])
+        val listed = store.list("com.demo.one")
+        val listedBatch = (listed["batches"] as List<*>)[0] as Map<*, *>
+        assertEquals("auto", listedBatch["source"])
+        val zip = store.zipBatch("com.demo.one", batch["id"] as String)
+        ZipFile(zip).use { z ->
+            val meta = JSONObject(String(z.getInputStream(z.getEntry("meta.json")).readBytes(), Charsets.UTF_8))
+            assertEquals("auto", meta.optString("source"))
+        }
+        // Manual default and legacy meta without source.
+        val manualTmp = tmpDir("save-manual")
+        val manualFile = File(manualTmp, "dex_1.dex").apply { writeBytes(dexBytes) }
+        val manualRes = result.copy(files = listOf(DexDumpCollector.DumpFile(
+            manualFile.absolutePath, dexBytes.size.toLong(), DexDumpCollector.md5Hex(dexBytes), 2, 4, "0x1000")),
+            tempDir = manualTmp.absolutePath)
+        val manual = store.saveDump("com.demo.two", manualRes)
+        assertEquals("manual", manual["source"])
+        // Remove source from batch meta and verify list() backfills manual.
+        val metaFile = File(root, "com.demo.two/" + ((manual["batch"] as Map<*, *>)["id"] as String) + "/meta.json")
+        val metaObj = JSONObject(metaFile.readText()).apply { remove("source") }
+        metaFile.writeText(metaObj.toString())
+        val legacy = (store.list("com.demo.two")["batches"] as List<*>)[0] as Map<*, *>
+        assertEquals("manual", legacy["source"])
+    }
+
     @Test fun storeRejectsTraversalAndReportsEmptyRuns() {
         val root = tmpDir("store-bad")
         val export = tmpDir("export-bad")

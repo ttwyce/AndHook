@@ -2,6 +2,20 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.23] — 2026-12-21
+
+- **修复 Android 16 hidepid 下主进程被壳的幽灵进程绕过（Issue #1 复测）**:
+  - **root 进程表**：`/proc` 只能看到不到 3 个自身相关 PID 时（实测 `su 10434 -c ls /proc` 仅 3 个），不再依赖 Frida 的进程名。新增 root 白名单命令 `ps -A -o PID,PPID,UID,ARGS`（失败依次回退 `...UID,NAME` 与默认 `ps -A`），读取完整进程表的真实 cmdline、UID、PPID；结果缓存 1 秒，避免 600ms watcher 每 tick 拉起 su。
+  - **匹配合并**：`ProcessMatch.matchEntries` 不再因 `byName` 命中就提前 return，而是合并 byName + byUid（UID 可用时优先）+ label（UID 不可用时的兜底）并按 `zygote` 父进程、线程数、PID 排序。中国移动场景真实主进程 `16434:China Mobile` 与幽灵 `16452:com.greenpoint...` 均会被匹配，真实主进程稳定排第一；同 UID 子进程仅在开启子进程注入时加入，隔离沙箱（不同 UID）仍排除。
+  - **日志**：`watcher: matched` 输出候选 PID 的进程名、uid、ppid，便于定位改名/幽灵进程。
+  - **主进程回退**：首选主进程 attach 失败但回退会话成功时，`mainPid` 不再为 0；若回退进程经判定是 zygote 之外的幽灵/非 ART 进程，`runtime.mainArtLikely=false`，日志记录 warning，App 详情页显示“非 ART 回退进程”提示。attach 前仍会逐个候选解冻 cgroup freezer。
+- **新增每应用“自动脱壳”开关（默认关闭）**:
+  - `AppConfig.autoDexDump=false`、全局 `Settings.autoDexDumpDefault=false`（仅新建/新配置的应用继承 global 默认，已有应用不变）；新增桥接方法 `appSetAutoDexDump`（参数 `pkg` + `autoDexDump`），`appList`/`appGet` 透出该字段。
+  - 注入成功回调 `onInjectSuccess` 触发：已开启自动脱壳时在独立 `andhook-auto-dex` 线程立即执行一次 `dumpDexMemory`，按 `pkg:pid` 防重入、不循环重试；失败只记录日志并结束，新 PID 重新触发；与手动脱壳共用 `dexDumpRunning` 互斥，避免并发扫描；运行期间沿用 cgroup 解冻看门狗。
+  - 脱壳批次写入 `source=auto|manual`（`meta.json` 与 `dexDumpList` 返回，旧批次缺省补为 `manual`）；脱壳结果页显示“自动脱壳/手动脱壳”标签并监听 `dexDump` 事件自动刷新。
+  - UI：App 详情页头部新增“自动脱壳”Switch（注入成功后自动在目标进程内完成脱壳，推荐加固应用开启）；脱壳页顶部新增同款 Switch（开关打开时若当前已注入会立即安排一次自动脱壳）；设置页新增“新应用默认自动脱壳”Switch（默认关）。
+  - 新增/更新测试：Kotlin **153 个测试全部通过**（新增 hidepid 改名主进程 vs 同包名幽灵、label 兜底、root 进程命令白名单、autoDexDump 配置/默认值、DexDumpStore auto 来源与旧批次回填 manual）；Flutter **35 个测试全部通过**（新增自动脱壳开关与批次自动标签断言），`flutter analyze` 无问题。版本升至 `0.2.23`（`pubspec.yaml` 0.2.23+25），MCP 工具数仍为 53。
+
 ## [0.2.22] — 2026-12-21
 
 - **修复脱壳命中壳的幽灵进程 / 目标被 Android 16 cgroup freezer 冻结（Issue #1，中国移动 · 梆梆企业版）**:
@@ -256,3 +270,4 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 [0.2.21]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.21
 [0.2.20]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.20
 [0.2.22]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.22
+[0.2.23]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.23

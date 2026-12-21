@@ -62,6 +62,8 @@ class RuntimeManager(
         val sessions = LinkedHashMap<Int, SessionState>()
         var mainPid: Int = 0
         var lastError: String = ""
+        /** False when the attached primary PID looks like a packer phantom (no ART), not the zygote child. */
+        var mainArtLikely: Boolean = true
 
         val primary: SessionState? get() = sessions[mainPid] ?: sessions.values.firstOrNull()
         val injected: Boolean get() = sessions.isNotEmpty()
@@ -139,6 +141,8 @@ class RuntimeManager(
     private val backoffs = HashMap<String, Backoff>()
     private val lastRelaunchAt = HashMap<String, Long>()
     private var lastFrozenLogKey = ""
+    private var rootProcCacheAt = 0L
+    private var rootProcCache: List<ProcEntry> = emptyList()
 
     /** Optional hook for network capture (M9): (pkg, pid, script, payload). */
     @Volatile
@@ -379,6 +383,23 @@ class RuntimeManager(
             backoffs.remove(pkg)
             lastFrozenLogKey = ""
             rt.lastError = ""
+            // Never leave mainPid=0 when some session attached (e.g. the preferred
+            // zygote child failed but a fallback phantom succeeded). Mark a fallback
+            // that lacks ART/zygote characteristics so UI and logs can surface it.
+            if (rt.mainPid == 0 || !rt.sessions.containsKey(rt.mainPid)) {
+                val fallback = orderedDumpSessions(rt).firstOrNull()
+                if (fallback != null) {
+                    rt.mainPid = fallback.pid
+                    if (fallback.pid != preferredPid) {
+                        engineLog.warn("attach $pkg preferred pid=$preferredPid unavailable; using fallback pid=${fallback.pid}", pkg)
+                    }
+                }
+            }
+            val procMap = runCatching { listProcesses().associateBy { it.pid } }.getOrDefault(emptyMap())
+            rt.mainArtLikely = isArtLikelyEntry(rt.mainPid, procMap)
+            if (!rt.mainArtLikely) {
+                engineLog.warn("attach $pkg main pid=${rt.mainPid} looks like a non-ART phantom process (parent is not zygote); dex dump may fail", pkg)
+            }
             engineLog.info(
                 "attached $pkg pid=${rt.mainPid} (${rt.sessions.size} session(s), ${rt.scriptCount} script(s)) [$reason]",
                 pkg,
@@ -732,7 +753,7 @@ class RuntimeManager(
     @Synchronized
     fun setAppEnabled(pkg: String, enabled: Boolean, label: String = ""): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
-        val prev = configStore.getAppConfig(pkg) ?: AppConfig(pkg = pkg, appName = label.ifBlank { pkg })
+        val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg, label)
         val next = prev.copy(enabled = enabled, appName = prev.appName.ifBlank { label.ifBlank { pkg } })
         configStore.saveAppConfig(next)
         if (!enabled) {
@@ -745,9 +766,26 @@ class RuntimeManager(
         return runtimeMap(pkg)
     }
 
+    private fun newAppConfig(pkg: String, label: String = ""): AppConfig = AppConfig(
+        pkg = pkg,
+        appName = label.ifBlank { targetLabel(pkg) }.ifBlank { pkg },
+        autoDexDump = settingsProvider().autoDexDumpDefault,
+    )
+
+    @Synchronized
+    fun setAppAutoDexDump(pkg: String, enabled: Boolean): Map<String, Any?> {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg)
+        val next = prev.copy(autoDexDump = enabled)
+        configStore.saveAppConfig(next)
+        engineLog.info("auto dex dump for $pkg: enabled=$enabled")
+        onStatusChanged()
+        return runtimeMap(pkg) + ("config" to next.toJson().toMap())
+    }
+
     @Synchronized
     fun setAppAutoAttach(pkg: String, autoAttach: Boolean, autoAttachSubprocess: Boolean? = null): Map<String, Any?> {
-        val prev = configStore.getAppConfig(pkg) ?: AppConfig(pkg = pkg, appName = pkg)
+        val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg)
         val next = prev.copy(
             autoAttach = autoAttach,
             autoAttachSubprocess = autoAttachSubprocess ?: prev.autoAttachSubprocess,
@@ -770,8 +808,7 @@ class RuntimeManager(
     @Synchronized
     fun setAppInjectTiming(pkg: String, delaySec: Int, processFilter: String): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
-        val prev = configStore.getAppConfig(pkg)
-            ?: AppConfig(pkg = pkg, appName = targetLabel(pkg).ifBlank { pkg })
+        val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg)
         val next = prev.copy(
             injectDelaySec = InjectTimingRules.normalizeDelay(delaySec),
             processFilter = InjectTimingRules.normalizeFilter(processFilter),
@@ -802,27 +839,48 @@ class RuntimeManager(
         scriptStates[pkg]?.remove(name)
     }
 
-    private fun isArtLikelyPid(pid: Int): Boolean {
-        val meta = readProcMeta(pid.toString())
-        val ppid = meta.second
-        val threads = meta.third
+    /**
+     * Heuristic: a real Android app process is forked by zygote; a packer's
+     * same-named phantom fork has the app process as parent. Unknown metadata is
+     * treated as "possibly ART" so we only flag a phantom when there is evidence.
+     */
+    private fun isArtLikelyEntry(pid: Int, procs: Map<Int, ProcEntry>): Boolean {
+        val meta = procs[pid]
+        var ppid = meta?.ppid ?: 0
+        var threads = meta?.threads ?: 0
+        if (meta == null) {
+            val pm = readProcMeta(pid.toString())
+            ppid = pm.second
+            threads = pm.third
+        }
         if (ppid > 1) {
+            val parent = procs[ppid]
+            if (parent != null) {
+                return parent.name.contains("zygote", ignoreCase = true)
+            }
             val cmd = runCatching { File("/proc/$ppid/cmdline").readBytes() }.getOrNull()
             if (cmd != null && cmd.isNotEmpty()) {
                 val parentName = String(cmd, Charsets.UTF_8).substringBefore('\u0000')
-                if (parentName.contains("zygote", ignoreCase = true)) return true
-                if (parentName.isNotBlank()) return false
+                if (parentName.isNotBlank()) return parentName.contains("zygote", ignoreCase = true)
             }
         }
-        return threads >= 16
+        if (threads >= 16) return true
+        if (threads > 0) return false
+        return true
     }
 
     private fun orderedDumpSessions(rt: AppRuntime): List<SessionState> {
         val list = rt.sessions.values.toList()
+        if (list.size <= 1) return list
+        val procs = runCatching { listProcesses().associateBy { it.pid } }.getOrDefault(emptyMap())
+        val art = list.associate { it.pid to isArtLikelyEntry(it.pid, procs) }
+        val threads = list.associate { it.pid to
+            ((procs[it.pid]?.threads ?: 0).takeIf { n -> n > 0 } ?: readProcMeta(it.pid.toString()).third)
+        }
         return list.sortedWith(
             compareByDescending<SessionState> { it.pid == rt.mainPid }
-                .thenByDescending { isArtLikelyPid(it.pid) }
-                .thenByDescending { readProcMeta(it.pid.toString()).third }
+                .thenByDescending { art[it.pid] == true }
+                .thenByDescending { threads[it.pid] ?: 0 }
                 .thenBy { it.pid }
         )
     }
@@ -1130,6 +1188,7 @@ class RuntimeManager(
             "fuse" to fs.fused,
             "fuseReason" to fs.reason,
             "lastError" to (rt?.lastError ?: ""),
+            "mainArtLikely" to (rt?.mainArtLikely != false),
             "sessions" to (rt?.sessions?.values?.map {
                 mapOf("pid" to it.pid, "sessionId" to it.sessionId, "scripts" to it.scripts.keys.toList())
             } ?: emptyList<Any>()),
@@ -1156,8 +1215,11 @@ class RuntimeManager(
     @Synchronized
     fun listProcesses(): List<ProcEntry> {
         val fromProc = readProcProcesses()
-        // /proc of other processes may be restricted (hidepid); fall back to frida's process list.
-        if (fromProc.size > 2 && fromProc.any { it.pid != android.os.Process.myPid() }) return fromProc
+        // On older Android versions /proc is readable and gives exact cmdline+metadata.
+        // Android 16 may expose only a handful of own pids, so require several other
+        // processes with PPid metadata before trusting /proc as the full table.
+        val readableOthers = fromProc.count { it.pid != android.os.Process.myPid() && it.ppid > 0 }
+        if (readableOthers >= 5) return fromProc
         val info = server.serverInfo
         if (info.connected && info.deviceId >= 0) {
             val fromFrida = runCatching {
@@ -1166,9 +1228,85 @@ class RuntimeManager(
                     ProcEntry(it.pid, it.name, meta.first, meta.second, meta.third)
                 }
             }.getOrNull()
-            if (!fromFrida.isNullOrEmpty()) return fromFrida
+            if (!fromFrida.isNullOrEmpty()) {
+                // Android 16 hidepid hides other processes' /proc metadata from our uid.
+                // Without UID/PPID, Frida's label-only process names cannot distinguish
+                // the real main process ("China Mobile") from a same-named phantom fork.
+                val withMeta = fromFrida.count { it.uid > 0 && it.ppid > 0 }
+                if (withMeta < (fromFrida.size + 1) / 2) {
+                    val fromRoot = listProcessesViaRoot()
+                    if (fromRoot.isNotEmpty()) return fromRoot
+                }
+                return fromFrida
+            }
         }
+        val fromRoot = listProcessesViaRoot()
+        if (fromRoot.isNotEmpty()) return fromRoot
         return fromProc
+    }
+
+    /** Parses `ps -A -o PID,PPID,UID,ARGS` (or NAME fallback) into ProcEntry rows. */
+    private fun parseProcTable(text: String): List<ProcEntry> {
+        val out = ArrayList<ProcEntry>()
+        for (raw in text.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val parts = line.split(Regex("\\s+"), limit = 4)
+            if (parts.size < 4) continue
+            val pid = parts[0].toIntOrNull() ?: continue
+            val ppid = parts[1].toIntOrNull() ?: 0
+            val uid = parts[2].toIntOrNull() ?: -1
+            val name = parts[3].trim()
+            if (pid <= 0 || name.isEmpty()) continue
+            out.add(ProcEntry(pid, name, uid, ppid, 0))
+        }
+        return out
+    }
+
+    /** Parses default `ps -A` output by locating PID/PPID/NAME columns in the header. */
+    private fun parseDefaultProcTable(text: String): List<ProcEntry> {
+        val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        if (lines.size < 2) return emptyList()
+        val header = lines.first().split(Regex("\\s+"))
+        val pidIdx = header.indexOfFirst { it.equals("PID", ignoreCase = true) }
+        val ppidIdx = header.indexOfFirst { it.equals("PPID", ignoreCase = true) }
+        val nameIdx = header.indexOfFirst { it.equals("NAME", ignoreCase = true) }
+        if (pidIdx < 0 || ppidIdx < 0 || nameIdx < 0) return emptyList()
+        val out = ArrayList<ProcEntry>()
+        for (line in lines.drop(1)) {
+            val parts = line.split(Regex("\\s+"))
+            if (parts.size <= maxOf(pidIdx, ppidIdx, nameIdx)) continue
+            val pid = parts[pidIdx].toIntOrNull() ?: continue
+            val ppid = parts[ppidIdx].toIntOrNull() ?: 0
+            val name = parts.drop(nameIdx).joinToString(" ").trim()
+            if (pid <= 0 || name.isEmpty()) continue
+            out.add(ProcEntry(pid, name, -1, ppid, 0))
+        }
+        return out
+    }
+
+    /**
+     * Root process table for Android 16 where an app uid cannot read other pids'
+     * /proc metadata. Cached briefly so the 600ms watcher does not spawn su every tick.
+     */
+    private fun listProcessesViaRoot(): List<ProcEntry> {
+        val now = System.currentTimeMillis()
+        if (rootProcCacheAt > 0 && now - rootProcCacheAt < 1_000L) return rootProcCache
+        if (!su.isRootAvailable()) return emptyList()
+        var out = emptyList<ProcEntry>()
+        val full = runCatching { su.run(RootCommands.listProcesses(), timeoutSec = 4) }.getOrNull()
+        if (full?.ok == true) out = parseProcTable(full.output)
+        if (out.isEmpty()) {
+            val byName = runCatching { su.run(RootCommands.listProcessesByName(), timeoutSec = 4) }.getOrNull()
+            if (byName?.ok == true) out = parseProcTable(byName.output)
+        }
+        if (out.isEmpty()) {
+            val dflt = runCatching { su.run(RootCommands.listProcessesDefault(), timeoutSec = 4) }.getOrNull()
+            if (dflt?.ok == true) out = parseDefaultProcTable(dflt.output)
+        }
+        rootProcCacheAt = now
+        rootProcCache = out
+        return out
     }
 
     private fun readProcProcesses(): List<ProcEntry> {

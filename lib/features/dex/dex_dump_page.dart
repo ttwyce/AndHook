@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -34,14 +36,62 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
   String _packer = 'auto';
   bool _loading = true;
   bool _running = false;
+  bool _autoDexDump = false;
   String? _error;
   Map<String, dynamic>? _lastSummary;
+  StreamSubscription<Map<String, dynamic>>? _sub;
 
   @override
   void initState() {
     super.initState();
     _load();
     _loadProfiles();
+    _loadAutoDexDump();
+    _sub = ref.read(bridgeProvider).events.listen((ev) {
+      if (ev['type'] != 'dexDump' || !mounted) return;
+      final data = asMap(ev['data']);
+      if ('${data['pkg'] ?? ''}' != widget.pkg) return;
+      _load(silent: true);
+      if (data['source'] == 'auto') {
+        final ok = data['ok'] == true;
+        final saved = (data['saved'] as num?)?.toInt() ?? 0;
+        showSnack(context, ok ? '自动脱壳完成，已保存 $saved 个 DEX' : '自动脱壳失败：${data['error'] ?? '未提取到 DEX，请看日志'}');
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadAutoDexDump() async {
+    try {
+      final r = asMap(await ref.read(bridgeProvider).invoke('appGet', {'pkg': widget.pkg}));
+      if (!mounted) return;
+      final cfg = asMap(r['config']);
+      setState(() => _autoDexDump = cfg['autoDexDump'] == true);
+    } catch (_) {}
+  }
+
+  Future<void> _setAutoDexDump(bool v) async {
+    setState(() => _autoDexDump = v);
+    try {
+      final r = await ref.read(bridgeProvider).invoke('appSetAutoDexDump', {
+        'pkg': widget.pkg,
+        'autoDexDump': v,
+      });
+      if (r == null) throw '设置失败';
+      if (mounted) {
+        showSnack(context, v ? '已开启自动脱壳：注入成功后自动脱壳一次' : '已关闭自动脱壳');
+        _loadAutoDexDump();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _autoDexDump = !v);
+      showSnack(context, '设置自动脱壳失败：${_errText(e)}');
+    }
   }
 
   Future<void> _loadProfiles() async {
@@ -192,6 +242,23 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
         child: ListView(
           padding: const EdgeInsets.only(bottom: 32),
           children: [
+            SectionCard(
+              padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+              child: Row(children: [
+                Icon(Icons.auto_fix_high, size: 20, color: scheme.primary),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('自动脱壳', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                    Text('注入成功后自动在目标进程内完成脱壳（推荐加固应用开启）；默认关闭', style: TextStyle(fontSize: 11)),
+                  ]),
+                ),
+                Switch(
+                  value: _autoDexDump,
+                  onChanged: _running ? null : _setAutoDexDump,
+                ),
+              ]),
+            ),
             SectionCard(
               title: '内存脱壳',
               trailing: Icon(Icons.inventory_2_outlined, color: scheme.primary, size: 20),
@@ -372,6 +439,7 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
         dexes.fold<int>(0, (a, d) => a + ((d['size'] as num?)?.toInt() ?? 0));
     final truncated = (stats['truncated'] as num?)?.toInt() ?? 0;
     final packerLabel = '${batch['packerLabel'] ?? ''}';
+    final autoSource = '${batch['source'] ?? 'manual'}' == 'auto';
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -380,7 +448,11 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
           child: Row(children: [
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('批次 ${batch['id']}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                Row(children: [
+                  Flexible(child: Text('批次 ${batch['id']}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
+                  const SizedBox(width: 6),
+                  Pill(label: autoSource ? '自动脱壳' : '手动脱壳', color: autoSource ? Colors.blue : scheme.outline),
+                ]),
                 const SizedBox(height: 2),
                 Text(
                   '${dexes.length} 个 DEX · ${formatBytes(totalBytes)} · ${formatTime(createdAt)}${pid > 0 ? ' · PID $pid' : ''}${packerLabel.isNotEmpty ? ' · $packerLabel' : ''}',

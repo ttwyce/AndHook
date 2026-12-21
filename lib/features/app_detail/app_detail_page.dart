@@ -169,6 +169,14 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
         await _loadAll(silent: true);
       });
 
+  Future<void> _setAutoDexDump(bool v) => _runAction('autoDexDump', () async {
+        final r = await _invoke('appSetAutoDexDump', {'pkg': pkg, 'autoDexDump': v});
+        if (r != null && mounted) {
+          showSnack(context, v ? '已开启自动脱壳：注入成功后自动脱壳一次' : '已关闭自动脱壳');
+        }
+        await _loadAll(silent: true);
+      });
+
   Future<void> _editInjectTiming() async {
     final cfg = asMap(_detail['config']);
     final result = await showDialog<({int delay, String filter})>(
@@ -475,6 +483,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
             if (cfg['enabled'] == true) Pill(label: s.enabled, color: scheme.primary),
             if (delaySec > 0) Pill(label: '延迟 ${delaySec}s', color: scheme.tertiary, icon: Icons.timer_outlined),
             if (processFilter.isNotEmpty) Pill(label: '仅进程 ${_shortText(processFilter)}', color: scheme.secondary, icon: Icons.filter_alt_outlined),
+            if (cfg['autoDexDump'] == true) Pill(label: '自动脱壳', color: scheme.primary, icon: Icons.auto_fix_high),
             if (fuse) const Pill(label: '已熔断', color: Colors.red, icon: Icons.warning_amber),
             ActionChip(
               avatar: const Icon(Icons.schedule, size: 16),
@@ -502,7 +511,30 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
               padding: const EdgeInsets.only(top: 4),
               child: Text(lastError, style: TextStyle(color: scheme.error, fontSize: 12), maxLines: 2, overflow: TextOverflow.ellipsis),
             ),
-          const SizedBox(height: 8),
+          if (injected && rt['mainArtLikely'] == false)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '当前注入的是回退进程（可能是壳的幽灵进程，非 ART 主进程），脱壳可能失败；建议将应用切到前台后重试注入。',
+                style: TextStyle(color: Colors.orange.shade800, fontSize: 12),
+              ),
+            ),
+          const SizedBox(height: 6),
+          Row(children: [
+            Icon(Icons.auto_fix_high, size: 18, color: scheme.primary),
+            const SizedBox(width: 8),
+            const Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('自动脱壳', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                Text('注入成功后自动在目标进程内完成脱壳（推荐加固应用开启）', style: TextStyle(fontSize: 11)),
+              ]),
+            ),
+            Switch(
+              value: cfg['autoDexDump'] == true,
+              onChanged: _action != null ? null : (v) => _setAutoDexDump(v),
+            ),
+          ]),
+          const SizedBox(height: 6),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(children: [

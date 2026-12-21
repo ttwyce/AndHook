@@ -11,6 +11,7 @@ class Settings {
     required this.autoRelaunch,
     required this.spawnRelaunch,
     required this.autoAttachSubprocess,
+    this.autoDexDumpDefault = false,
     required this.prelude,
     required this.notifyOnInjectSuccess,
     required this.backGuard,
@@ -38,6 +39,8 @@ class Settings {
   final bool autoRelaunch;
   final bool spawnRelaunch;
   final bool autoAttachSubprocess;
+  /// Default for newly configured apps (off by default; existing app choices are unchanged).
+  final bool autoDexDumpDefault;
   final bool prelude;
   final bool notifyOnInjectSuccess;
   final bool backGuard;
@@ -84,7 +87,7 @@ class Settings {
 
   static const _known = <String>{
     'injectMode', 'host', 'port', 'embeddedPort', 'autostart', 'autoAttach',
-    'autoRelaunch', 'spawnRelaunch', 'autoAttachSubprocess', 'prelude', 'notifyOnInjectSuccess', 'backGuard', 'maxRecordsMb',
+    'autoRelaunch', 'spawnRelaunch', 'autoAttachSubprocess', 'autoDexDumpDefault', 'prelude', 'notifyOnInjectSuccess', 'backGuard', 'maxRecordsMb',
     'recordStack', 'recordBase64', 'recordHex', 'redact', 'fuseThreshold',
     'mcpEnabled', 'mcpPort', 'mcpLan', 'mcpToken', 'theme', 'locale',
   };
@@ -110,6 +113,8 @@ class Settings {
       spawnRelaunch: _bool(json['spawnRelaunch'], d.spawnRelaunch),
       autoAttachSubprocess:
           _bool(json['autoAttachSubprocess'], d.autoAttachSubprocess),
+      autoDexDumpDefault:
+          _bool(json['autoDexDumpDefault'], d.autoDexDumpDefault),
       prelude: _bool(json['prelude'], d.prelude),
       notifyOnInjectSuccess: _bool(json['notifyOnInjectSuccess'], d.notifyOnInjectSuccess),
       backGuard: _bool(json['backGuard'], d.backGuard),
@@ -140,6 +145,7 @@ class Settings {
         'autoRelaunch': autoRelaunch,
         'spawnRelaunch': spawnRelaunch,
         'autoAttachSubprocess': autoAttachSubprocess,
+        'autoDexDumpDefault': autoDexDumpDefault,
         'prelude': prelude,
         'notifyOnInjectSuccess': notifyOnInjectSuccess,
         'backGuard': backGuard,
@@ -167,6 +173,7 @@ class Settings {
     bool? autoRelaunch,
     bool? spawnRelaunch,
     bool? autoAttachSubprocess,
+    bool? autoDexDumpDefault,
     bool? prelude,
     bool? notifyOnInjectSuccess,
     bool? backGuard,
@@ -193,6 +200,7 @@ class Settings {
         autoRelaunch: autoRelaunch ?? this.autoRelaunch,
         spawnRelaunch: spawnRelaunch ?? this.spawnRelaunch,
         autoAttachSubprocess: autoAttachSubprocess ?? this.autoAttachSubprocess,
+        autoDexDumpDefault: autoDexDumpDefault ?? this.autoDexDumpDefault,
         prelude: prelude ?? this.prelude,
         notifyOnInjectSuccess: notifyOnInjectSuccess ?? this.notifyOnInjectSuccess,
         backGuard: backGuard ?? this.backGuard,

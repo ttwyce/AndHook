@@ -72,6 +72,9 @@ class EmbeddedCommandTest {
             RootCommands.launchApp("com.example.app"),
             RootCommands.readCgroupFreeze(3435),
             RootCommands.unfreezePid(3435),
+            RootCommands.listProcesses(),
+            RootCommands.listProcessesByName(),
+            RootCommands.listProcessesDefault(),
             "id",
             "kill 123 2>/dev/null; true",
         )
@@ -92,6 +95,7 @@ class EmbeddedCommandTest {
         assertFalse(RootCommands.isAllowed(RootCommands.startServer(27042) + "; reboot"))
         assertFalse(RootCommands.isAllowed("sh -c 'reboot'"))
         assertFalse(RootCommands.isAllowed("am force-stop com.x; reboot"))
+        assertFalse(RootCommands.isAllowed("ps -A -o PID,PPID,UID,ARGS; reboot"))
         assertFalse(RootCommands.isAllowed("kill -0 12345678"))
     }
 

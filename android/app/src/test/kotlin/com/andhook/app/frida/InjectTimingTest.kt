@@ -72,13 +72,16 @@ class InjectTimingTest {
         val defaults = AppConfig.fromJson(JSONObject().put("pkg", "com.example.app"))
         assertEquals(0, defaults.injectDelaySec)
         assertEquals("", defaults.processFilter)
+        assertFalse(defaults.autoDexDump)
 
-        val cfg = AppConfig(pkg = "com.example.app").copy(injectDelaySec = 300, processFilter = "com.example.app:push,抖音")
+        val cfg = AppConfig(pkg = "com.example.app").copy(injectDelaySec = 300, processFilter = "com.example.app:push,抖音", autoDexDump = true)
         val parsed = AppConfig.fromJson(JSONObject(cfg.toJson().toString()))
         assertEquals(300, parsed.injectDelaySec)
         assertEquals("com.example.app:push,抖音", parsed.processFilter)
+        assertTrue(parsed.autoDexDump)
         assertTrue(cfg.toJson().has("injectDelaySec"))
         assertTrue(cfg.toJson().has("processFilter"))
+        assertTrue(cfg.toJson().has("autoDexDump"))
 
         val clamped = AppConfig.fromJson(JSONObject().put("pkg", "com.example.app").put("injectDelaySec", 9999).put("processFilter", " a , a , b "))
         assertEquals(300, clamped.injectDelaySec)

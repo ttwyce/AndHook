@@ -132,6 +132,47 @@ class TargetMatchTest {
     }
 
     @Test
+    fun renamedMainProcessBeatsSamePackageGhostProcess() {
+        // Issue #1 retest on Android 16 (hidepid): Frida reports the real main
+        // process by its app label "China Mobile" while the packer's phantom fork
+        // owns the package name. Merging byName + byUid and ranking the zygote child
+        // first keeps the real ART process as the preferred PID.
+        val entries = listOf(
+            RuntimeManager.ProcEntry(1620, "zygote64", 0),
+            RuntimeManager.ProcEntry(16434, "China Mobile", 10431, ppid = 1620, threads = 214),
+            RuntimeManager.ProcEntry(16452, "com.greenpoint.android.mc10086.activity", 10431, ppid = 16434, threads = 7),
+            RuntimeManager.ProcEntry(16453, "com.greenpoint.android.mc10086.activity:tools", 10431, ppid = 16434, threads = 12),
+        )
+        assertEquals(
+            listOf(16434, 16452),
+            ProcessMatch.matchEntries(
+                entries, "com.greenpoint.android.mc10086.activity",
+                includeSub = false, appUid = 10431, label = "China Mobile",
+            ),
+        )
+        assertEquals(
+            listOf(16434, 16452, 16453),
+            ProcessMatch.matchEntries(
+                entries, "com.greenpoint.android.mc10086.activity",
+                includeSub = true, appUid = 10431, label = "China Mobile",
+            ),
+        )
+    }
+
+    @Test
+    fun labelFallbackStillFindsRenamedMainWhenUidIsUnavailable() {
+        val entries = listOf(
+            RuntimeManager.ProcEntry(16434, "China Mobile", -1),
+            RuntimeManager.ProcEntry(16452, "com.greenpoint.android.mc10086.activity", -1),
+        )
+        val matched = ProcessMatch.matchEntries(
+            entries, "com.greenpoint.android.mc10086.activity",
+            includeSub = false, appUid = 10431, label = "China Mobile",
+        )
+        assertEquals(listOf(16434, 16452), matched)
+    }
+
+    @Test
     fun sameUidSubprocessOnlyIncludedWhenEnabled() {
         val entries = listOf(
             RuntimeManager.ProcEntry(20655, "抖音", 10234),

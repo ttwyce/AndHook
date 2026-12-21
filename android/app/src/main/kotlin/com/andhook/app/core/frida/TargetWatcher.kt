@@ -36,35 +36,29 @@ object ProcessMatch {
         appUid: Int = -1,
         label: String = "",
     ): List<Int> {
-        val mainEntries = procs.filter { it.name == pkg }
-        if (mainEntries.isNotEmpty()) {
-            val subByName = if (includeSub) {
-                procs.filter { it.name.startsWith("$pkg:") }.map { it.pid }.sorted()
-            } else {
-                emptyList()
-            }
-            return sortMainProcesses(mainEntries, procs) + subByName
+        // Merge name, UID and label matches instead of returning early on a name hit.
+        // A packer can fork a same-named phantom process that owns the package name,
+        // while the real zygote child runs under the app label ("China Mobile").
+        // UID is the authoritative key when available; the name is only a hint.
+        val mainMap = LinkedHashMap<Int, RuntimeManager.ProcEntry>()
+        fun addMain(p: RuntimeManager.ProcEntry) {
+            if (p.name.startsWith("$pkg:")) return
+            mainMap.putIfAbsent(p.pid, p)
         }
+        procs.filter { it.name == pkg }.forEach(::addMain)
         val uidProcs = if (appUid > 0) procs.filter { it.uid == appUid } else emptyList()
-        val candidates = when {
-            uidProcs.isNotEmpty() -> uidProcs
-            label.isNotBlank() -> procs.filter { it.name == label }
-            else -> emptyList()
+        uidProcs.forEach(::addMain)
+        if (uidProcs.isEmpty() && label.isNotBlank()) {
+            procs.filter { it.name == label }.forEach(::addMain)
         }
-        if (candidates.isEmpty()) {
-            return if (includeSub) procs.filter { it.name.startsWith("$pkg:") }.map { it.pid }.sorted() else emptyList()
-        }
-        val main = ArrayList<RuntimeManager.ProcEntry>()
-        val sub = ArrayList<Int>()
-        for (p in candidates) {
-            val subName = p.name.startsWith("$pkg:")
-            if (subName) {
-                if (includeSub) sub.add(p.pid)
-            } else {
-                main.add(p)
-            }
-        }
-        return sortMainProcesses(main, procs) + sub.sorted()
+        val subPids = if (includeSub) {
+            // When UID metadata is available, isolated sandbox processes live under a
+            // different uid and must not be treated as app subprocesses.
+            procs.filter {
+                it.name.startsWith("$pkg:") && (uidProcs.isEmpty() || it.uid == appUid)
+            }.map { it.pid }.distinct().sorted()
+        } else emptyList()
+        return sortMainProcesses(mainMap.values.toList(), procs) + subPids
     }
 
     /**
@@ -81,7 +75,6 @@ object ProcessMatch {
                 if (parent != null) return 0
             }
             if (p.threads >= 16) return 2
-            if (p.threads > 0) return 1
             return 1
         }
         return main.sortedWith(
@@ -261,8 +254,13 @@ class TargetWatcher(
                 lastPids[pkg] = pids
                 frozenNotice.remove(pkg)
                 if (pids.isNotEmpty()) {
-                    val desc = procs.filter { it.pid in pids }
-                        .joinToString(",") { "${it.pid}:${it.name}" }
+                    val appUid = runtime.appUid(pkg)
+                    val desc = procs.filter {
+                        it.pid in pids || (appUid > 0 && it.uid == appUid && !it.name.startsWith("$pkg:"))
+                    }.joinToString(",") { p ->
+                        "${p.pid}:${p.name}" +
+                            (if (p.uid > 0) "(uid=${p.uid}" + (if (p.ppid > 0) ",ppid=${p.ppid}" else "") + ")" else "")
+                    }
                     infoLog("watcher: matched $pkg pid=$desc")
                     // A new process instance deserves an immediate try even if the previous
                     // one failed to attach (e.g. it was frozen while starting).

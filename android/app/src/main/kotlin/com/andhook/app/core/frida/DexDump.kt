@@ -772,8 +772,9 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
         return File(File(rootDir, validPkg(pkg)), batchId)
     }
 
-    fun saveDump(pkg: String, r: DexDumpCollector.DumpResult): Map<String, Any?> {
+    fun saveDump(pkg: String, r: DexDumpCollector.DumpResult, source: String = "manual"): Map<String, Any?> {
         validPkg(pkg)
+        val src = if (source == "auto") "auto" else "manual"
         val tmpDir = File(r.tempDir)
         try {
             if (!r.ok && r.files.isEmpty()) {
@@ -792,6 +793,7 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                     "batch" to null,
                     "stats" to r.stats,
                     "durationMs" to r.durationMs,
+                    "source" to src,
                     "message" to if (timedOut) {
                         "扫描超时（仅扫描了部分内存），未在内存中找到可导出的 DEX"
                     } else {
@@ -812,11 +814,11 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
             try {
                 val dexArr = JSONArray()
                 for ((idx, f) in r.files.withIndex()) {
-                    val src = File(f.tempPath)
-                    if (!src.exists()) continue
+                    val tempDex = File(f.tempPath)
+                    if (!tempDex.exists()) continue
                     val name = "dex_${idx + 1}.dex"
                     val dst = File(dir, name)
-                    if (!src.renameTo(dst)) src.copyTo(dst, overwrite = true)
+                    if (!tempDex.renameTo(dst)) tempDex.copyTo(dst, overwrite = true)
                     dexArr.put(JSONObject().apply {
                         put("file", name)
                         put("size", f.size)
@@ -837,6 +839,7 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                     put("pid", r.pid)
                     put("createdAt", System.currentTimeMillis())
                     put("durationMs", r.durationMs)
+                    put("source", src)
                     put("packer", r.packer.ifBlank { PackerProfiles.AUTO })
                     put("packerLabel", PackerProfiles.labelFor(r.packer.ifBlank { PackerProfiles.AUTO }))
                     put("stats", statsObj)
@@ -851,6 +854,7 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                     "batch" to meta.toMap(),
                     "stats" to r.stats,
                     "durationMs" to r.durationMs,
+                    "source" to src,
                     "message" to "已提取 ${dexArr.length()} 个 DEX" +
                         (r.files.sumOf { it.stubMethods }.let { if (it > 0) "（提示：$it 个方法疑似被抽取，代码未还原）" else "" }) +
                         if (r.ok) "" else "（扫描未完整结束，已保存已找到的部分：${r.error.take(80)}）",
@@ -892,6 +896,7 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                     if (fileRe.matches(name) && File(dir, name).isFile) kept.put(d)
                 }
                 meta.put("dexes", kept)
+                if (!meta.has("source")) meta.put("source", "manual")
                 meta.toMap()
             }
         }.sortedByDescending { (it["createdAt"] as? Number)?.toLong() ?: 0L }
