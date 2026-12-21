@@ -10,7 +10,7 @@ import '../../core/models/models.dart';
 import '../../core/state/providers.dart';
 import '../../core/widgets/common.dart';
 
-const kAppVersion = '0.2.12';
+const kAppVersion = '0.2.13';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -249,6 +249,13 @@ class SettingsPage extends ConsumerWidget {
             title: Text(s.autoRelaunch),
             value: settings.autoRelaunch,
             onChanged: (v) => _patch(context, ref, (c) => c.copyWith(autoRelaunch: v)),
+          ),
+          SwitchListTile(
+            dense: true,
+            title: Text(s.injectSuccessNotify),
+            subtitle: Text(s.injectSuccessNotifyDesc),
+            value: settings.notifyOnInjectSuccess,
+            onChanged: (v) => _patch(context, ref, (c) => c.copyWith(notifyOnInjectSuccess: v)),
           ),
           ListTile(
             dense: true,

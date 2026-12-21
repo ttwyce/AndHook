@@ -42,6 +42,7 @@ class RuntimeManager(
     private val generatedSource: (AppConfig) -> String,
     private val post: (() -> Unit) -> Unit,
     private val onStatusChanged: () -> Unit,
+    private val onInjectSuccess: (pkg: String, pid: Int, scriptCount: Int, mode: String) -> Unit = { _, _, _, _ -> },
 ) : FridaEngine.EventListener {
 
     class SessionState(val pkg: String, val pid: Int, val sessionId: Long) {
@@ -71,6 +72,8 @@ class RuntimeManager(
     private val scriptIndex = HashMap<Long, ScriptRef>()
     private val sessionIndex = HashMap<Long, String>()
     private val backoffs = HashMap<String, Backoff>()
+    private val lastRelaunchAt = HashMap<String, Long>()
+    private var lastFrozenLogKey = ""
 
     /** Optional hook for network capture (M9): (pkg, pid, script, payload). */
     @Volatile
@@ -92,6 +95,7 @@ class RuntimeManager(
 
     // ---- message routing ---------------------------------------------------
 
+    @Synchronized
     private fun handleScriptMessage(scriptId: Long, message: String, data: ByteArray?) {
         val ref = scriptIndex[scriptId] ?: return
         val parsed = ScriptLog.parse(message, data)
@@ -124,6 +128,7 @@ class RuntimeManager(
         }
     }
 
+    @Synchronized
     private fun handleSessionDetached(sessionId: Long, reason: Int, crashJson: String) {
         val pkg = sessionIndex.remove(sessionId) ?: return
         val rt = runtimes[pkg] ?: return
@@ -196,8 +201,9 @@ class RuntimeManager(
         for (pid in pids) {
             if (rt.sessions.containsKey(pid)) continue
             if (isFrozen(pid)) {
-                frozenSkipped++
-                continue
+                // Never silently skip a stopped-looking pid: try the native attach anyway
+                // (with its own cancellable timeout) and let frida decide.
+                engineLog.warn("attach $pkg pid=$pid process state looks stopped/frozen; attempting anyway", pkg)
             }
             var sessionId = -1L
             try {
@@ -215,9 +221,20 @@ class RuntimeManager(
                 val msg = (t as? CoreException)?.message ?: t.message ?: "attach failed"
                 lastError = msg
                 if (sessionId >= 0) cleanupSession(rt, sessionId, detachNative = true)
-                engineLog.error("attach $pkg pid=$pid failed: $msg", pkg)
                 if (isFrozenError(msg)) {
                     frozenSkipped++
+                    val key = "$pkg:$pid"
+                    if (lastFrozenLogKey != key) {
+                        lastFrozenLogKey = key
+                        engineLog.warn("attach $pkg pid=$pid deferred: process is frozen by the system; will retry", pkg)
+                    }
+                    continue
+                }
+                engineLog.error("attach $pkg pid=$pid failed: $msg", pkg)
+                if (isTransientAttachError(msg)) {
+                    // Process-start races / frozen processes / slow launches are transient:
+                    // retry with backoff instead of fusing an otherwise healthy app.
+                    engineLog.warn("transient attach failure for $pkg pid=$pid: $msg; will retry", pkg)
                     continue
                 }
                 val st = fuse.recordFailure(pkg, msg, System.currentTimeMillis())
@@ -233,25 +250,29 @@ class RuntimeManager(
         if (newSessions > 0) {
             fuse.recordSuccess(pkg)
             backoffs.remove(pkg)
+            lastFrozenLogKey = ""
             rt.lastError = ""
             engineLog.info(
                 "attached $pkg pid=${rt.mainPid} (${rt.sessions.size} session(s), ${rt.scriptCount} script(s)) [$reason]",
                 pkg,
             )
+            runCatching { onInjectSuccess(pkg, rt.mainPid, rt.scriptCount, reason) }
         } else if (rt.sessions.isEmpty()) {
             val fused = fuse.isFused(pkg)
+            val frozenOnly = frozenSkipped > 0 && (lastError == null || isFrozenError(lastError ?: ""))
             val msg = when {
                 fused -> fuse.state(pkg).reason.ifBlank { "应用已熔断" }
                 lastError != null -> lastError
-                frozenSkipped > 0 -> "目标进程被系统冻结"
+                frozenOnly -> "目标进程被系统冻结"
                 else -> "attach failed"
             }
             rt.lastError = msg
             // Publish the failure so the home list can leave the "等待进程" state
             // and show lastError / fuse instead of staying stale until manual refresh.
             onStatusChanged()
-            if (frozenSkipped > 0 && lastError == null) {
-                scheduleBackoff(pkg)
+            if (frozenOnly) {
+                // Keep retrying quickly so opening the app from launcher injects within ~2s.
+                scheduleFrozenBackoff(pkg)
                 throw CoreException("APP_FROZEN", msg, "目标进程处于冻结状态，请将其切到前台或重启应用")
             }
             scheduleBackoff(pkg)
@@ -270,6 +291,7 @@ class RuntimeManager(
         for (sid in rt.sessions.values.map { it.sessionId }.toList()) cleanupSession(rt, sid, detachNative = true)
         runtimes.remove(pkg)
         backoffs.remove(pkg)
+        lastFrozenLogKey = ""
         engineLog.info("detached $pkg ($reason)", pkg)
         onStatusChanged()
         return mapOf("ok" to true, "pkg" to pkg, "detached" to true)
@@ -441,6 +463,12 @@ class RuntimeManager(
     @Synchronized
     fun relaunch(pkg: String): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val now = System.currentTimeMillis()
+        if (shouldCoalesceRelaunch(lastRelaunchAt[pkg] ?: 0L, now)) {
+            engineLog.info("ignored duplicate relaunch for $pkg", pkg)
+            return runtimeMap(pkg) + ("debounced" to true)
+        }
+        lastRelaunchAt[pkg] = now
         detach(pkg, "relaunch")
         val deviceId = runCatching { server.ensureConnected() }.getOrNull()
         if (deviceId != null) {
@@ -509,6 +537,7 @@ class RuntimeManager(
             "spawned $pkg pid=$pid and injected before resume (${rt.sessions.size} session(s), ${rt.scriptCount} script(s)) [spawn]",
             pkg,
         )
+        runCatching { onInjectSuccess(pkg, pid, rt.scriptCount, "spawn") }
         onStatusChanged()
         return mapOf("ok" to true, "pkg" to pkg, "pid" to pid, "spawn" to true)
     }
@@ -583,6 +612,11 @@ class RuntimeManager(
     fun enabledAppConfigs(): List<AppConfig> = configStore.listAppConfigs().filter { it.enabled }
 
     @Synchronized
+    fun resetBackoff(pkg: String) {
+        backoffs.remove(pkg)
+    }
+
+    @Synchronized
     fun backoffState(pkg: String): Backoff = backoffs[pkg] ?: Backoff()
 
     private fun scheduleBackoff(pkg: String) {
@@ -591,6 +625,12 @@ class RuntimeManager(
         val delays = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
         val delay = delays[(b.failures - 1).coerceIn(0, delays.size - 1)]
         b.nextAttemptAt = System.currentTimeMillis() + delay
+    }
+
+    /** Frozen apps are expected to recover quickly once the user brings them to foreground. */
+    private fun scheduleFrozenBackoff(pkg: String) {
+        val b = backoffs.getOrPut(pkg) { Backoff() }
+        b.nextAttemptAt = System.currentTimeMillis() + 2_000L
     }
 
     @Synchronized
@@ -629,6 +669,7 @@ class RuntimeManager(
 
     // ---- process discovery ------------------------------------------------------
 
+    @Synchronized
     fun listProcesses(): List<ProcEntry> {
         val fromProc = readProcProcesses()
         // /proc of other processes may be restricted (hidepid); fall back to frida's process list.
@@ -720,6 +761,27 @@ class RuntimeManager(
             REASON_CONNECTION_TERMINATED -> "connection_terminated"
             REASON_DEVICE_LOST -> "device_lost"
             else -> "unknown($reason)"
+        }
+
+        /** Repeated taps / queued UI requests within this window collapse into one relaunch. */
+        const val RELAUNCH_COALESCE_MS = 1_500L
+
+        fun shouldCoalesceRelaunch(lastAt: Long, now: Long, windowMs: Long = RELAUNCH_COALESCE_MS): Boolean =
+            lastAt > 0L && now >= lastAt && now - lastAt < windowMs
+
+        /**
+         * Failures caused by a target that is still starting, frozen by the OS or dying
+         * between process enumeration and attach. These must retry via backoff rather
+         * than counting towards the circuit breaker.
+         */
+        fun isTransientAttachError(message: String): Boolean {
+            val m = message.lowercase()
+            return m.contains("timeout") || m.contains("timed out") ||
+                m.contains("cancelled") || m.contains("canceled") ||
+                m.contains("frozen") || m.contains("freezer") ||
+                m.contains("not found") || m.contains("no such process") ||
+                m.contains("gone") ||
+                m.contains("connection") || m.contains("device lost")
         }
     }
 }

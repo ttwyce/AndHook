@@ -1,7 +1,7 @@
 name: andhook
 description: "AndHook — Frida hook manager with built-in MCP control plane."
 publish_to: 'none'
-version: 0.2.12+14
+version: 0.2.13+15
 
 environment:
   sdk: ^3.14.3

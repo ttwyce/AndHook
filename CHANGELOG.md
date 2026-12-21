@@ -2,6 +2,18 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.13] — 2026-12-21
+
+### Added
+
+- **Overall injection success popup + switch**: once a target app session is created and scripts are loaded (manual attach, watcher auto-attach or spawn/relaunch), `InjectNotifier` shows a HIGH-importance system heads-up notification “注入成功” with the app name, PID, script count and trigger mode (falls back to a Toast when notification permission is unavailable). Added Settings → Behavior → **注入成功弹窗提示** (`notifyOnInjectSuccess`, default on) to turn it off.
+
+### Fixed
+
+- **Re-injection after closing the target app from the desktop**: the target watcher now runs on its own worker thread (previously queued behind UI/MCP calls on the single facade executor), polls every 600 ms, logs matched/started/gone/frozen transitions, resets retry backoff when a new PID appears, and no longer silently skips “stopped/frozen” PIDs (`/proc` state T/t) or lets one frozen state block auto-attach forever. Transient attach failures (target starting, frozen cgroup, timeout, process vanished) retry with backoff instead of tripping the 3-failure circuit breaker.
+- **Long stalls / repeated restarts on in-app buttons**: moved the watcher off the facade queue; added a cancellable 5 s timeout to native `frida_device_attach_sync` and 10 s to `spawn_sync` (instead of frida's ~27 s default); relaunch requests for the same package within 1.5 s are coalesced server-side; app detail action buttons are disabled with a spinner while an operation is in flight.
+- Bumped app/MCP version strings to `0.2.13` (`pubspec.yaml` 0.2.13+15). Added 4 Kotlin tests (119 Kotlin tests total) and extended Flutter settings tests.
+
 ## [0.2.12] — 2026-12-21
 
 ### Fixed
@@ -131,6 +143,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.13]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.13
 [0.2.12]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.12
 [0.2.11]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.11
 [0.2.10]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.10

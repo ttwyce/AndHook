@@ -18,6 +18,8 @@
 #include <string.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <errno.h>
+#include <time.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -81,6 +83,67 @@ static void ah_set_error(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
     va_end(ap);
+}
+
+/*
+ * Cancellable timeout guard for blocking frida `*_sync` calls. Without this,
+ * frida's default 30s attach timeout stalls the whole watcher / UI queue when
+ * a target process is stopping or unresponsive.
+ */
+typedef struct {
+    GCancellable *cancellable;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    gboolean finished;
+    guint timeout_sec;
+} AhCallTimeout;
+
+static void *ah_call_timeout_thread(void *data) {
+    AhCallTimeout *t = (AhCallTimeout *) data;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t) t->timeout_sec;
+    pthread_mutex_lock(&t->lock);
+    while (!t->finished) {
+        int rc = pthread_cond_timedwait(&t->cond, &t->lock, &ts);
+        if (rc == ETIMEDOUT) {
+            if (!t->finished) g_cancellable_cancel(t->cancellable);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    g_object_unref(t->cancellable);
+    pthread_cond_destroy(&t->cond);
+    pthread_mutex_destroy(&t->lock);
+    free(t);
+    return NULL;
+}
+
+static AhCallTimeout *ah_call_timeout_start(GCancellable *cancellable, guint timeout_sec) {
+    AhCallTimeout *t = (AhCallTimeout *) calloc(1, sizeof(AhCallTimeout));
+    if (t == NULL) return NULL;
+    t->cancellable = g_object_ref(cancellable);
+    t->timeout_sec = timeout_sec;
+    pthread_mutex_init(&t->lock, NULL);
+    pthread_cond_init(&t->cond, NULL);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, ah_call_timeout_thread, t) != 0) {
+        g_object_unref(t->cancellable);
+        pthread_cond_destroy(&t->cond);
+        pthread_mutex_destroy(&t->lock);
+        free(t);
+        return NULL;
+    }
+    pthread_detach(thread);
+    return t;
+}
+
+static void ah_call_timeout_stop(AhCallTimeout *t) {
+    if (t == NULL) return;
+    pthread_mutex_lock(&t->lock);
+    t->finished = TRUE;
+    pthread_cond_signal(&t->cond);
+    pthread_mutex_unlock(&t->lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -548,13 +611,20 @@ JNIEXPORT jlong JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeAttach
         return -1;
     }
     GError *error = NULL;
-    FridaSession *session = frida_device_attach_sync(device, (guint) pid, NULL, NULL, &error);
+    GCancellable *cancellable = g_cancellable_new();
+    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 5);
+    FridaSession *session = frida_device_attach_sync(device, (guint) pid, NULL, cancellable, &error);
+    gboolean timed_out = g_cancellable_is_cancelled(cancellable);
+    ah_call_timeout_stop(timeout);
+    g_object_unref(cancellable);
     g_object_unref(device);
     if (session == NULL) {
-        ah_set_error("%s", error != NULL ? error->message : "attach failed");
+        if (timed_out) ah_set_error("attach timed out after 5s");
+        else ah_set_error("%s", error != NULL ? error->message : "attach failed");
         if (error != NULL) g_clear_error(&error);
         return -1;
     }
+    if (error != NULL) g_clear_error(&error);
     pthread_mutex_lock(&g_lock);
     if (g_session_count >= AH_MAX_SESSIONS) {
         pthread_mutex_unlock(&g_lock);
@@ -740,14 +810,21 @@ JNIEXPORT jint JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeSpawn(J
         return 0;
     }
     GError *error = NULL;
-    guint pid = frida_device_spawn_sync(device, program, NULL, NULL, &error);
+    GCancellable *cancellable = g_cancellable_new();
+    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 10);
+    guint pid = frida_device_spawn_sync(device, program, NULL, cancellable, &error);
+    gboolean timed_out = g_cancellable_is_cancelled(cancellable);
+    ah_call_timeout_stop(timeout);
+    g_object_unref(cancellable);
     free(program);
     g_object_unref(device);
     if (pid == 0) {
-        ah_set_error("%s", error != NULL ? error->message : "spawn failed");
+        if (timed_out) ah_set_error("spawn timed out after 10s");
+        else ah_set_error("%s", error != NULL ? error->message : "spawn failed");
         if (error != NULL) g_clear_error(&error);
         return 0;
     }
+    if (error != NULL) g_clear_error(&error);
     return (jint) pid;
 }
 

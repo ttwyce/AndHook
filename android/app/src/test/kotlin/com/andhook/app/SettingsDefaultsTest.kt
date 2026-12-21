@@ -25,9 +25,17 @@ class SettingsDefaultsTest {
         assertFalse(s.recordBase64)
         assertFalse(s.recordHex)
         assertTrue(s.prelude)
+        assertTrue(s.notifyOnInjectSuccess)
         val ext = ExtensionCatalog.defaults()
         assertFalse(ext.optBoolean("all", true))
         assertFalse(ext.optJSONObject("recordSettings")!!.optBoolean("enable", true))
+    }
+
+    @Test
+    fun injectSuccessNotificationSettingRoundTrips() {
+        val json = Settings().copy(notifyOnInjectSuccess = false).toJson()
+        assertFalse(Settings.fromJson(json).notifyOnInjectSuccess)
+        assertTrue(Settings.fromJson(JSONObject()).notifyOnInjectSuccess)
     }
 
     @Test

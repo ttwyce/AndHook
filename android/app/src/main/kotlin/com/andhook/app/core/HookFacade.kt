@@ -66,6 +66,11 @@ class HookFacade(private val context: Context) {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "andhook-facade").apply { isDaemon = true }
     }
+    // TargetWatcher runs on its own single thread so a slow native attach / process
+    // enumeration never blocks UI button calls queued on the facade executor.
+    private val watcherExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "andhook-watcher-worker").apply { isDaemon = true }
+    }
 
     // ---- network capture store (M9) ------------------------------------------
     private val netCapture = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -92,6 +97,20 @@ class HookFacade(private val context: Context) {
         generatedSource = generatedSource,
         post = { r -> executor.execute(r) },
         onStatusChanged = { emitStatus() },
+        onInjectSuccess = { pkg, pid, scriptCount, mode ->
+            val name = configStore.getAppConfig(pkg)?.appName?.takeIf { it.isNotBlank() } ?: pkg
+            if (settings.notifyOnInjectSuccess) {
+                InjectNotifier.notifySuccess(appContext, name, pkg, pid, scriptCount, mode)
+            }
+            eventBus.emit(
+                "injectSuccess",
+                mapOf(
+                    "pkg" to pkg, "appName" to name, "pid" to pid,
+                    "scriptCount" to scriptCount, "mode" to mode,
+                    "ts" to System.currentTimeMillis(),
+                ),
+            )
+        },
     )
 
     val watcher = TargetWatcher(
@@ -99,8 +118,9 @@ class HookFacade(private val context: Context) {
         server = serverManager,
         fuse = fuse,
         settingsProvider = { settings },
-        post = { r -> executor.execute(r) },
+        post = { r -> watcherExecutor.execute(r) },
         log = { msg -> engineLog.warn(msg) },
+        infoLog = { msg -> engineLog.info(msg) },
     )
 
     val mcpTools = McpTools(
@@ -147,6 +167,7 @@ class HookFacade(private val context: Context) {
     fun close() {
         runCatching { mcpServer.stop() }
         runCatching { watcher.stop() }
+        runCatching { watcherExecutor.shutdownNow() }
         runCatching { runtime.resetSessions("service stopped") }
         runCatching { serverManager.stopEmbedded() }
         executor.shutdownNow()

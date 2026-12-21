@@ -31,6 +31,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
   List<LogLine> _logs = [];
   bool _loading = true;
   String? _error;
+  String? _action;
   Timer? _debounce;
   StreamSubscription<Map<String, dynamic>>? _sub;
 
@@ -107,31 +108,54 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
 
   // ---- header actions -------------------------------------------------------
 
-  Future<void> _attach() async {
-    final r = await _invoke('appAttach', {'pkg': pkg});
-    if (r != null && mounted) showSnack(context, '已发起注入');
-    await _loadAll(silent: true);
+  /// Serializes header actions in the UI so impatient taps cannot queue multiple
+  /// relaunch/attach requests while the first one is still running.
+  Future<void> _runAction(String key, Future<void> Function() body) async {
+    if (_action != null) return;
+    setState(() => _action = key);
+    try {
+      await body();
+    } finally {
+      if (mounted) setState(() => _action = null);
+    }
   }
 
-  Future<void> _detach() async {
-    await _invoke('appDetach', {'pkg': pkg});
-    await _loadAll(silent: true);
+  Widget _actionIcon(String key, IconData icon) {
+    if (_action == key) {
+      return const SizedBox(
+        width: 16,
+        height: 16,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      );
+    }
+    return Icon(icon, size: 18);
   }
 
-  Future<void> _relaunch() async {
-    await _invoke('appRelaunch', {'pkg': pkg});
-    await _loadAll(silent: true);
-  }
+  Future<void> _attach() => _runAction('attach', () async {
+        final r = await _invoke('appAttach', {'pkg': pkg});
+        if (r != null && mounted) showSnack(context, '已发起注入');
+        await _loadAll(silent: true);
+      });
 
-  Future<void> _clearFuse() async {
-    await _invoke('appClearFuse', {'pkg': pkg});
-    await _loadAll(silent: true);
-  }
+  Future<void> _detach() => _runAction('detach', () async {
+        await _invoke('appDetach', {'pkg': pkg});
+        await _loadAll(silent: true);
+      });
 
-  Future<void> _setAutoAttach(bool v) async {
-    await _invoke('appSetAutoAttach', {'pkg': pkg, 'autoAttach': v});
-    await _loadAll(silent: true);
-  }
+  Future<void> _relaunch() => _runAction('relaunch', () async {
+        await _invoke('appRelaunch', {'pkg': pkg});
+        await _loadAll(silent: true);
+      });
+
+  Future<void> _clearFuse() => _runAction('clearFuse', () async {
+        await _invoke('appClearFuse', {'pkg': pkg});
+        await _loadAll(silent: true);
+      });
+
+  Future<void> _setAutoAttach(bool v) => _runAction('autoAttach', () async {
+        await _invoke('appSetAutoAttach', {'pkg': pkg, 'autoAttach': v});
+        await _loadAll(silent: true);
+      });
 
   // ---- hook actions ---------------------------------------------------------
 
@@ -416,20 +440,36 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
             scrollDirection: Axis.horizontal,
             child: Row(children: [
               if (injected)
-                FilledButton.tonalIcon(icon: const Icon(Icons.link_off, size: 18), label: Text(s.detach), onPressed: _detach)
+                FilledButton.tonalIcon(
+                  icon: _actionIcon('detach', Icons.link_off),
+                  label: Text(s.detach),
+                  onPressed: _action != null ? null : _detach,
+                )
               else
-                FilledButton.icon(icon: const Icon(Icons.bolt, size: 18), label: Text(s.attach), onPressed: _attach),
+                FilledButton.icon(
+                  icon: _actionIcon('attach', Icons.bolt),
+                  label: Text(s.attach),
+                  onPressed: _action != null ? null : _attach,
+                ),
               const SizedBox(width: 6),
-              OutlinedButton.icon(icon: const Icon(Icons.restart_alt, size: 18), label: Text(s.relaunch), onPressed: _relaunch),
+              OutlinedButton.icon(
+                icon: _actionIcon('relaunch', Icons.restart_alt),
+                label: Text(_action == 'relaunch' ? '重启中…' : s.relaunch),
+                onPressed: _action != null ? null : _relaunch,
+              ),
               if (fuse) ...[
                 const SizedBox(width: 6),
-                OutlinedButton.icon(icon: const Icon(Icons.healing, size: 18), label: Text(s.clearFuse), onPressed: _clearFuse),
+                OutlinedButton.icon(
+                  icon: _actionIcon('clearFuse', Icons.healing),
+                  label: Text(s.clearFuse),
+                  onPressed: _action != null ? null : _clearFuse,
+                ),
               ],
               const SizedBox(width: 6),
               OutlinedButton.icon(
-                icon: const Icon(Icons.sync, size: 18),
+                icon: _actionIcon('autoAttach', Icons.sync),
                 label: Text('自动重挂'),
-                onPressed: () => _setAutoAttach(!(cfg['autoAttach'] != false)),
+                onPressed: _action != null ? null : () => _setAutoAttach(!(cfg['autoAttach'] != false)),
               ),
             ]),
           ),
