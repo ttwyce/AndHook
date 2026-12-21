@@ -33,7 +33,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     _load();
     _sub = ref.read(bridgeProvider).events.listen((ev) {
       final t = ev['type'];
-      if (t == 'status' || t == 'app_changed' || t == 'detached') {
+      if (t == 'status' || t == 'app_changed' || t == 'detached' || t == 'fuse') {
         _debounce?.cancel();
         _debounce = Timer(const Duration(milliseconds: 500), _load);
       }
@@ -141,6 +141,10 @@ class _HomePageState extends ConsumerState<HomePage> {
       appBar: AppBar(
         title: const Text('AndHook'),
         actions: [
+          IconButton(
+              icon: const Icon(Icons.bug_report_outlined),
+              tooltip: s.t('软件内日志', 'App logs'),
+              onPressed: () => context.push('/logs')),
           IconButton(icon: const Icon(Icons.refresh), tooltip: s.refresh, onPressed: _load),
           PopupMenuButton<String>(
             onSelected: (v) {
@@ -294,6 +298,9 @@ class _HomePageState extends ConsumerState<HomePage> {
     if (!a.autoAttach) {
       return s.t('应用自动重挂已关闭', 'App auto-attach off');
     }
+    if (a.lastError.isNotEmpty) {
+      return s.t('注入失败', 'Attach failed');
+    }
     return s.t('等待进程', 'Waiting');
   }
 
@@ -333,6 +340,13 @@ class _HomePageState extends ConsumerState<HomePage> {
               children: [
                 Text('${a.pkg}${a.versionName.isNotEmpty ? ' · ${a.versionName}' : ''}',
                     maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                if (a.enabled && !a.injected && a.lastError.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(a.lastError,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: scheme.error)),
+                ],
                 const SizedBox(height: 3),
                 Wrap(spacing: 4, runSpacing: 2, children: [
                   if (a.injected) Pill(label: '${s.injected}${a.pid > 0 ? ' pid ${a.pid}' : ''}', color: Colors.green, icon: Icons.bolt),

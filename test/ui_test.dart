@@ -6,6 +6,7 @@ import 'package:andhook/core/state/providers.dart';
 import 'package:andhook/core/theme.dart';
 import 'package:andhook/core/widgets/common.dart';
 import 'package:andhook/features/home/home_page.dart';
+import 'package:andhook/features/logs/logs_page.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -13,6 +14,8 @@ import 'package:material_ui/material_ui.dart';
 class _FakeBridge implements CoreBridge {
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final calls = <String>[];
+
+  void emit(Map<String, dynamic> ev) => _events.add(ev);
 
   @override
   Stream<Map<String, dynamic>> get events => _events.stream;
@@ -67,6 +70,28 @@ class _FakeBridge implements CoreBridge {
         };
       case 'appSetEnabled':
         return {'ok': true};
+      case 'getEngineLogs':
+        return {
+          'items': [
+            {
+              'id': 1,
+              'ts': 1766300000000,
+              'pkg': '',
+              'script': '',
+              'level': 'info',
+              'message': 'HookFacade started',
+            }
+          ]
+        };
+      case 'diagnosticsExport':
+        return {
+          'ok': true,
+          'name': 'andhook-diagnostics-20261221-120000.txt',
+          'bytes': 4096,
+          'lines': 42,
+          'shared': true,
+          'content': 'AndHook 诊断报告',
+        };
       default:
         return {'ok': true};
     }
@@ -130,5 +155,46 @@ void main() {
     await tester.tap(find.byType(Switch).last);
     await tester.pumpAndSettle();
     expect(bridge.calls.contains('appSetEnabled'), isTrue);
+  });
+
+  test('PlatformCoreBridge shares one event stream across subscribers', () {
+    final bridge = PlatformCoreBridge();
+    expect(identical(bridge.events, bridge.events), isTrue);
+  });
+
+  testWidgets('LogsPage shows engine logs and exports diagnostics in one tap', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const LogsPage(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('软件内日志'), findsOneWidget);
+    expect(find.textContaining('HookFacade started'), findsOneWidget);
+    expect(find.text('一键导出并分享'), findsOneWidget);
+    await tester.tap(find.text('一键导出并分享'));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.contains('diagnosticsExport'), isTrue);
+  });
+
+  testWidgets('HomePage reloads appList when a status event arrives', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const HomePage(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final before = bridge.calls.where((c) => c == 'appList').length;
+    expect(before, 1);
+    bridge.emit({'type': 'status', 'data': <String, dynamic>{}});
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((c) => c == 'appList').length, before + 1);
   });
 }

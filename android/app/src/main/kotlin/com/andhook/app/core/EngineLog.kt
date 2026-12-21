@@ -55,6 +55,35 @@ class EngineLog(private val dir: File, private val capacity: Int = 2000) {
     fun warn(message: String, pkg: String = "", script: String = "") = log("warn", message, pkg, script)
     fun error(message: String, pkg: String = "", script: String = "") = log("error", message, pkg, script)
 
+    /**
+     * Returns the most recent [maxLines] persisted lines across daily log files,
+     * oldest first. Falls back to the in-memory ring when no file exists yet.
+     */
+    fun exportText(maxLines: Int = 1500): String {
+        val n = maxLines.coerceIn(1, 5000)
+        val files = dir.listFiles { f ->
+            f.isFile && f.name.startsWith("engine-") && f.name.endsWith(".log")
+        }?.sortedBy { it.name } ?: emptyList()
+        val tail = ArrayDeque<String>()
+        for (f in files) {
+            runCatching {
+                f.forEachLine { raw ->
+                    tail.addLast(raw)
+                    while (tail.size > n) tail.removeFirst()
+                }
+            }
+        }
+        if (tail.isEmpty()) {
+            synchronized(lock) {
+                for (line in ring) {
+                    tail.addLast(formatLine(line))
+                    while (tail.size > n) tail.removeFirst()
+                }
+            }
+        }
+        return tail.joinToString("\n")
+    }
+
     fun query(pkg: String? = null, script: String? = null, since: Long = 0L, limit: Int = 100): List<Line> {
         synchronized(lock) {
             val out = ArrayList<Line>()
@@ -69,11 +98,15 @@ class EngineLog(private val dir: File, private val capacity: Int = 2000) {
         }
     }
 
+    private fun formatLine(line: Line): String {
+        val ts = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date(line.ts))
+        return "$ts ${line.level.uppercase()} ${if (line.pkg.isNotEmpty()) "[${line.pkg}] " else ""}${line.message}"
+    }
+
     private fun appendFile(line: Line) {
         val day = dayFormat.format(Date(line.ts))
         val f = File(dir, "engine-$day.log")
-        val ts = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date(line.ts))
-        f.appendText("$ts ${line.level.uppercase()} ${if (line.pkg.isNotEmpty()) "[${line.pkg}] " else ""}${line.message}\n")
+        f.appendText(formatLine(line) + "\n")
     }
 
     /** Keeps only the most recent 7 daily files (audit retention rule, DESIGN §5.6). */

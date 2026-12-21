@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.7** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.8** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -29,7 +29,7 @@ Version **v0.2.7** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP refe
 - **DEX browser & Smali** — pure-Kotlin `classes*.dex` parser (classes / methods / fields, paging), smali text parser, one-tap "create hook" from a class/method.
 - **Network capture** — built-in OkHttp / HttpURLConnection / URL hook generator, body chunked read (256 KB cap, 500 entries), MCP `net_*` tools.
 - **Settings** — injection source, frida-server host/port, embedded server (start/stop), MCP port/LAN/token/start/stop/rotate, diagnostics, config export/import (merge | replace), device info. Optional features (boot start, MCP server, record helpers, extension switches) are **off by default**; **auto-attach is on by default but only acts on apps you explicitly enable** (and can be turned off globally). Existing installs are migrated once.
-- **Branding** — custom AndHook launcher icon across all densities.
+- **In-app logs & diagnostics export** — a dedicated **软件内日志** page (home bug icon + Settings → Tools) shows engine logs and has a one-tap **一键导出并分享** button that builds a redacted diagnostics bundle (device/version, root/injection status, diagnostics, app/process matching, recent processes, engine logs, script logs and errors — **no MCP token**) and opens the Android share sheet.
 - **Stable release signing** — CI signs release APKs with a persistent project keystore from GitHub Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_STORE_PASSWORD`), so newer builds install directly over older ones without uninstalling.
 - **Defaults** — no auto-start / MCP / recording helpers / extension switches unless explicitly enabled; auto-attach only targets explicitly enabled apps.
 
@@ -92,8 +92,8 @@ Full transport, error codes, tool schemas and examples: [`docs/MCP.md`](docs/MCP
 
 ## Tests
 
-- **Kotlin** (`android/app/src/test`, 95 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure).
-- **Flutter** (`test`, 16 tests): model parsing, descriptor helpers, HomePage widget test with a fake bridge.
+- **Kotlin** (`android/app/src/test`, 107 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export.
+- **Flutter** (`test`, 19 tests): model parsing, descriptor helpers, HomePage widget test with a fake bridge, shared event stream identity, status-triggered reload, LogsPage export action.
 
 ## License
 

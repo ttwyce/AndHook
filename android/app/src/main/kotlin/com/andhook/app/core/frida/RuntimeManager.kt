@@ -239,15 +239,24 @@ class RuntimeManager(
                 pkg,
             )
         } else if (rt.sessions.isEmpty()) {
-            val msg = lastError ?: if (frozenSkipped > 0) "目标进程被系统冻结" else "attach failed"
+            val fused = fuse.isFused(pkg)
+            val msg = when {
+                fused -> fuse.state(pkg).reason.ifBlank { "应用已熔断" }
+                lastError != null -> lastError
+                frozenSkipped > 0 -> "目标进程被系统冻结"
+                else -> "attach failed"
+            }
             rt.lastError = msg
+            // Publish the failure so the home list can leave the "等待进程" state
+            // and show lastError / fuse instead of staying stale until manual refresh.
+            onStatusChanged()
             if (frozenSkipped > 0 && lastError == null) {
                 scheduleBackoff(pkg)
                 throw CoreException("APP_FROZEN", msg, "目标进程处于冻结状态，请将其切到前台或重启应用")
             }
             scheduleBackoff(pkg)
-            if (fuse.isFused(pkg)) {
-                throw CoreException("APP_FUSED", fuse.state(pkg).reason, "请在应用详情页点击“恢复熔断”后再试")
+            if (fused) {
+                throw CoreException("APP_FUSED", msg, "请在应用详情页点击“恢复熔断”后再试")
             }
             throw CoreException("ATTACH_FAILED", msg, attachHint(msg))
         }

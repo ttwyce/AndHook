@@ -10,7 +10,7 @@ import '../../core/models/models.dart';
 import '../../core/state/providers.dart';
 import '../../core/widgets/common.dart';
 
-const kAppVersion = '0.2.7';
+const kAppVersion = '0.2.8';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -451,6 +451,14 @@ class SettingsPage extends ConsumerWidget {
       title: s.t('工具与数据', 'Tools & data'),
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Column(children: [
+        ListTile(
+          dense: true,
+          leading: const Icon(Icons.article_outlined),
+          title: Text(s.t('软件内日志', 'App logs')),
+          subtitle: Text(s.t('查看日志并一键导出分享诊断包', 'View logs and export/share diagnostics')),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => context.push('/logs'),
+        ),
         ListTile(
           dense: true,
           leading: const Icon(Icons.info_outline),

@@ -183,8 +183,9 @@ void main() {
       expect(st.root.suPresent, isTrue);
       expect(st.apps.single.pid, 9);
       expect(st.embedded.running, isFalse);
-      final app = InstalledApp.fromJson({'pkg': 'p', 'label': 'P', 'icon': 'AAAA'});
+      final app = InstalledApp.fromJson({'pkg': 'p', 'label': 'P', 'icon': 'AAAA', 'lastError': 'boom'});
       expect(app.icon, 'AAAA');
+      expect(app.lastError, 'boom');
       final st2 = EngineStatus.fromJson({});
       expect(st2.root.active, isFalse);
       expect(st2.root.reason, '');
