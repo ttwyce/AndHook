@@ -666,6 +666,19 @@ JNIEXPORT jlong JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeAttach
     return id;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeSessionIsDetached(JNIEnv *env, jclass clazz, jlong session_id) {
+    (void) env;
+    (void) clazz;
+    pthread_mutex_lock(&g_lock);
+    SessionEntry *se = find_session_locked(session_id);
+    gboolean detached = TRUE;
+    if (se != NULL && se->session != NULL) {
+        detached = frida_session_is_detached(se->session) ? TRUE : FALSE;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return detached ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDetach(JNIEnv *env, jclass clazz, jlong session_id) {
     (void) env;
     (void) clazz;
@@ -692,13 +705,16 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDet
 
     if (session == NULL) return JNI_FALSE;
 
-    GError *error = NULL;
-    GCancellable *cancellable = g_cancellable_new();
-    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
-    frida_session_detach_sync(session, cancellable, &error);
-    ah_call_timeout_stop(timeout);
-    g_object_unref(cancellable);
-    if (error != NULL) g_clear_error(&error);
+    gboolean already_detached = frida_session_is_detached(session) ? TRUE : FALSE;
+    if (!already_detached) {
+        GError *error = NULL;
+        GCancellable *cancellable = g_cancellable_new();
+        AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
+        frida_session_detach_sync(session, cancellable, &error);
+        ah_call_timeout_stop(timeout);
+        g_object_unref(cancellable);
+        if (error != NULL) g_clear_error(&error);
+    }
     for (int i = 0; i < script_free_count; i++) {
         if (scripts_to_free[i] != NULL) g_object_unref(scripts_to_free[i]);
     }
@@ -707,21 +723,67 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDet
     return JNI_TRUE;
 }
 
+/* Removes a session and its scripts from the native tables without any blocking
+ * frida `*_sync` call. Used before force-stopping a target (relaunch) so a stuck
+ * session cannot stall the relaunch for the full MCP timeout. */
+JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDropSession(JNIEnv *env, jclass clazz, jlong session_id) {
+    (void) env;
+    (void) clazz;
+    FridaSession *session = NULL;
+    FridaScript *scripts_to_free[AH_MAX_SCRIPTS];
+    int script_free_count = 0;
+
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_session_count; i++) {
+        if (g_sessions[i].id == session_id) {
+            session = g_sessions[i].session;
+            for (int j = i; j < g_session_count - 1; j++) g_sessions[j] = g_sessions[j + 1];
+            g_session_count--;
+            break;
+        }
+    }
+    for (int i = g_script_count - 1; i >= 0; i--) {
+        if (g_scripts[i].session_id == session_id) {
+            if (script_free_count < AH_MAX_SCRIPTS) scripts_to_free[script_free_count++] = g_scripts[i].script;
+            remove_script_locked(i);
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (session == NULL) return JNI_FALSE;
+    for (int i = 0; i < script_free_count; i++) {
+        if (scripts_to_free[i] != NULL) g_object_unref(scripts_to_free[i]);
+    }
+    g_object_unref(session);
+    AH_LOGI("dropped session=%lld (fast)", (long long) session_id);
+    return JNI_TRUE;
+}
+
 JNIEXPORT jlong JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeCreateScript(JNIEnv *env, jclass clazz, jlong session_id, jstring jsource, jstring jname) {
     (void) clazz;
     FridaSession *session = NULL;
+    gboolean session_detached = TRUE;
     pthread_mutex_lock(&g_lock);
     SessionEntry *se = find_session_locked(session_id);
-    if (se != NULL) session = se->session;
+    if (se != NULL && se->session != NULL) {
+        session = g_object_ref(se->session);
+        session_detached = frida_session_is_detached(session) ? TRUE : FALSE;
+    }
     pthread_mutex_unlock(&g_lock);
     if (session == NULL) {
         ah_set_error("session not found: %lld", (long long) session_id);
+        return -1;
+    }
+    if (session_detached) {
+        g_object_unref(session);
+        ah_set_error("session is detached");
         return -1;
     }
     char *source = ah_utf8(env, jsource);
     char *name = ah_utf8(env, jname);
     if (source == NULL) {
         ah_set_error("script source is null");
+        g_object_unref(session);
         free(name);
         return -1;
     }
@@ -736,6 +798,7 @@ JNIEXPORT jlong JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeCreate
     gboolean timed_out = g_cancellable_is_cancelled(cancellable);
     ah_call_timeout_stop(timeout);
     g_object_unref(cancellable);
+    g_object_unref(session);
     g_object_unref(options);
     free(source);
     free(name);
@@ -773,12 +836,24 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeLoa
     (void) env;
     (void) clazz;
     FridaScript *script = NULL;
+    gboolean session_detached = TRUE;
     pthread_mutex_lock(&g_lock);
     ScriptEntry *e = find_script_locked(script_id);
-    if (e != NULL) script = e->script;
+    if (e != NULL) {
+        script = g_object_ref(e->script);
+        SessionEntry *se = find_session_locked(e->session_id);
+        if (se != NULL && se->session != NULL) {
+            session_detached = frida_session_is_detached(se->session) ? TRUE : FALSE;
+        }
+    }
     pthread_mutex_unlock(&g_lock);
     if (script == NULL) {
         ah_set_error("script not found: %lld", (long long) script_id);
+        return JNI_FALSE;
+    }
+    if (session_detached) {
+        g_object_unref(script);
+        ah_set_error("session is detached");
         return JNI_FALSE;
     }
     GError *error = NULL;
@@ -793,13 +868,16 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeLoa
                      (error != NULL && error->message != NULL && error->message[0] != '\0') ? ": " : "",
                      (error != NULL && error->message != NULL && error->message[0] != '\0') ? error->message : "");
         if (error != NULL) g_clear_error(&error);
+        g_object_unref(script);
         return JNI_FALSE;
     }
     if (error != NULL) {
         ah_set_error("%s", error->message);
         g_clear_error(&error);
+        g_object_unref(script);
         return JNI_FALSE;
     }
+    g_object_unref(script);
     return JNI_TRUE;
 }
 
@@ -807,18 +885,28 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeUnl
     (void) env;
     (void) clazz;
     FridaScript *script = NULL;
+    gboolean session_detached = TRUE;
     pthread_mutex_lock(&g_lock);
     ScriptEntry *e = find_script_locked(script_id);
-    if (e != NULL) script = e->script;
+    if (e != NULL) {
+        script = g_object_ref(e->script);
+        SessionEntry *se = find_session_locked(e->session_id);
+        if (se != NULL && se->session != NULL) {
+            session_detached = frida_session_is_detached(se->session) ? TRUE : FALSE;
+        }
+    }
     pthread_mutex_unlock(&g_lock);
     if (script == NULL) return JNI_FALSE;
-    GError *error = NULL;
-    GCancellable *cancellable = g_cancellable_new();
-    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
-    frida_script_unload_sync(script, cancellable, &error);
-    ah_call_timeout_stop(timeout);
-    g_object_unref(cancellable);
-    if (error != NULL) g_clear_error(&error);
+    if (!session_detached) {
+        GError *error = NULL;
+        GCancellable *cancellable = g_cancellable_new();
+        AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
+        frida_script_unload_sync(script, cancellable, &error);
+        ah_call_timeout_stop(timeout);
+        g_object_unref(cancellable);
+        if (error != NULL) g_clear_error(&error);
+    }
+    g_object_unref(script);
     return JNI_TRUE;
 }
 
@@ -827,17 +915,23 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDes
     (void) clazz;
     FridaScript *script = NULL;
     GError *error = NULL;
+    gboolean session_detached = TRUE;
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_script_count; i++) {
         if (g_scripts[i].id == script_id) {
-            script = g_scripts[i].script;
+            gint64 owner_session_id = g_scripts[i].session_id;
+            script = g_object_ref(g_scripts[i].script);
             remove_script_locked(i);
+            SessionEntry *se = find_session_locked(owner_session_id);
+            if (se != NULL && se->session != NULL) {
+                session_detached = frida_session_is_detached(se->session) ? TRUE : FALSE;
+            }
             break;
         }
     }
     pthread_mutex_unlock(&g_lock);
     if (script == NULL) return JNI_FALSE;
-    if (!frida_script_is_destroyed(script)) {
+    if (!session_detached && !frida_script_is_destroyed(script)) {
         GCancellable *cancellable = g_cancellable_new();
         AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
         frida_script_unload_sync(script, cancellable, &error);
@@ -848,7 +942,8 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDes
             error = NULL;
         }
     }
-    g_object_unref(script);
+    g_object_unref(script); /* extra ref taken above */
+    g_object_unref(script); /* reference owned by the script table entry */
     return JNI_TRUE;
 }
 

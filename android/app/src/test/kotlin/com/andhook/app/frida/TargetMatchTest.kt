@@ -35,6 +35,13 @@ class TargetMatchTest {
     }
 
     @Test
+    fun defaultAttachTargetsOnlyPrimaryMainPid() {
+        assertEquals(listOf(100), ProcessMatch.targetPids(listOf(100, 105), explicitMulti = false))
+        assertEquals(listOf(100, 105, 101, 102), ProcessMatch.targetPids(listOf(100, 105, 101, 102), explicitMulti = true))
+        assertEquals(emptyList<Int>(), ProcessMatch.targetPids(emptyList(), explicitMulti = false))
+    }
+
+    @Test
     fun missingAppYieldsEmptyList() {
         assertTrue(ProcessMatch.match(procs, "com.not.running", includeSub = true).isEmpty())
     }

@@ -2,7 +2,7 @@
 
 AndHook embeds a local [Model Context Protocol](https://modelcontextprotocol.io) server inside the Kotlin foreground service. Every UI action talks to the same `HookFacade` as the MCP tools, so anything you can do in the app can be automated from an MCP client.
 
-- **Version:** `0.2.24`
+- **Version:** `0.2.25`
 - **Endpoint:** `http://127.0.0.1:18082/mcp` (default; change port / enable LAN in Settings → MCP)
 - **Transport:** streamable HTTP, JSON-RPC 2.0 over `POST /mcp` (stateless; no SSE stream, no `Mcp-Session-Id` required)
 - **Protocol versions:** `2025-03-26` (preferred), compatible with `2025-06-18` and `2024-11-05` (negotiated from `initialize.params.protocolVersion`)
@@ -194,7 +194,7 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 | `record_set_state` | Batch set `read` / `marked` | `ids[]`, `field: "read"\|"marked"`, `value` |
 | `record_delete` | Delete by ids or by filter, bounded to 500 per call | `ids?` or `pkg?`/`type?`/`beforeId?`, `maxAffected?` |
 | `record_clear` | Clear records — **requires `confirm: true`** | `pkg?`, `confirm` |
-| `log_list` | Engine/script logs (console.log / error / attach events) | `pkg?`, `script?`, `since?`, `limit?` |
+| `log_list` | Engine/script logs (console.log / error / attach events) | `pkg?`, `script?`, `since?`, `beforeId?`, `limit?` (default 20, max 100) |
 
 ### G. Network capture (4)
 

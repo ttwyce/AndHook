@@ -212,6 +212,19 @@ object FridaNative {
 
     fun detach(sessionId: Long): Boolean = ensureLoaded() && nativeDetach(sessionId)
 
+    /** Non-blocking native cleanup for a session we are about to kill (relaunch). */
+    fun dropSession(sessionId: Long): Boolean = ensureLoaded() && runCatching { nativeDropSession(sessionId) }.getOrDefault(false)
+
+    /** True when the native Frida session no longer exists or its transport has been detached. */
+    fun sessionIsDetached(sessionId: Long): Boolean {
+        if (!ensureLoaded()) return true
+        return try {
+            nativeSessionIsDetached(sessionId)
+        } catch (t: Throwable) {
+            true
+        }
+    }
+
     fun spawn(deviceId: Long, program: String): Int {
         if (!initialized) initialize()
         val pid = nativeSpawn(deviceId, program)
@@ -269,6 +282,10 @@ object FridaNative {
     private external fun nativeAttach(deviceId: Long, pid: Int): Long
 
     private external fun nativeDetach(sessionId: Long): Boolean
+
+    private external fun nativeSessionIsDetached(sessionId: Long): Boolean
+
+    private external fun nativeDropSession(sessionId: Long): Boolean
 
     private external fun nativeSpawn(deviceId: Long, program: String): Int
 

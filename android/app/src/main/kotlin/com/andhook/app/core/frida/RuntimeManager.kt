@@ -297,6 +297,7 @@ class RuntimeManager(
         if (fs.fused) {
             throw CoreException("APP_FUSED", fs.reason.ifBlank { "应用已熔断" }, "请在应用详情页点击“恢复熔断”后再试")
         }
+        pruneDetachedSessionsLocked(pkg)
         val settings = settingsProvider()
         val cfg = configStore.getAppConfig(pkg)
         val deviceId = server.ensureConnected()
@@ -316,15 +317,25 @@ class RuntimeManager(
             throw CoreException("APP_NOT_RUNNING", "$pkg 未在运行", "请先启动目标应用，或在详情页点击“重启应用”")
         }
         val primaryPid = matched.first()
-        val pids = if (onlyPids != null) matched.filter { it in onlyPids } else matched
-        if (pids.isEmpty()) return runtimeMap(pkg)
-        val preferredPid = if (primaryPid in pids) primaryPid else pids.first()
+        val scoped = if (onlyPids != null) matched.filter { it in onlyPids } else matched
+        if (scoped.isEmpty()) return runtimeMap(pkg)
+        val preferredPid = if (primaryPid in scoped) primaryPid else scoped.first()
+        // Default auto-attach/UI attach only binds the primary main process. Extra
+        // same-name/UID candidates are tried only as a fallback when the preferred
+        // one fails; multiple sessions are created only for explicit subprocess
+        // injection or a processFilter that intentionally matches several PIDs.
+        val explicitMulti = filter.isNotBlank() || includeSub
+        val pids = if (explicitMulti) scoped else listOf(preferredPid) + scoped.filter { it != preferredPid }
         val rt = runtimes.computeIfAbsent(pkg) { AppRuntime(pkg) }
+        if (!explicitMulti && rt.sessions.containsKey(preferredPid)) {
+            return runtimeMap(pkg)
+        }
         var lastError: String? = null
         var newSessions = 0
         var frozenSkipped = 0
 
         for (pid in pids) {
+            if (!explicitMulti && newSessions > 0) break
             if (rt.sessions.containsKey(pid)) continue
             if (isFrozenRobust(pid)) {
                 if (unfreezeProcess(pid)) {
@@ -370,7 +381,7 @@ class RuntimeManager(
                     continue
                 }
                 engineLog.error("attach $pkg pid=$pid failed: $msg", pkg)
-                if (isTransientAttachError(msg)) {
+                if (isTransientAttachError(msg) || (t as? CoreException)?.code == "SESSION_DEAD") {
                     // Process-start races / frozen processes / slow launches are transient:
                     // retry with backoff instead of fusing an otherwise healthy app.
                     engineLog.warn("transient attach failure for $pkg pid=$pid: $msg; will retry", pkg)
@@ -442,13 +453,30 @@ class RuntimeManager(
     }
 
     @Synchronized
-    fun detach(pkg: String, reason: String = "manual"): Map<String, Any?> {
+    fun detach(pkg: String, reason: String = "manual"): Map<String, Any?> =
+        detachInternal(pkg, reason, fastDrop = false)
+
+    private fun detachInternal(pkg: String, reason: String, fastDrop: Boolean): Map<String, Any?> {
         val rt = runtimes[pkg] ?: return mapOf("ok" to true, "pkg" to pkg, "detached" to false)
-        for (sid in rt.sessions.values.map { it.sessionId }.toList()) cleanupSession(rt, sid, detachNative = true)
+        if (fastDrop) {
+            for (session in rt.sessions.values.toList()) {
+                sessionIndex.remove(session.sessionId)
+                for ((name, sid) in session.scripts) {
+                    scriptIndex.remove(sid)
+                    stateOf(pkg, name).loadedPids.remove(session.pid)
+                }
+                session.scripts.clear()
+                runCatching { engine.dropSession(session.sessionId) }
+            }
+            rt.sessions.clear()
+            rt.mainPid = 0
+        } else {
+            for (sid in rt.sessions.values.map { it.sessionId }.toList()) cleanupSession(rt, sid, detachNative = true)
+        }
         runtimes.remove(pkg)
         backoffs.remove(pkg)
         lastFrozenLogKey = ""
-        engineLog.info("detached $pkg ($reason)", pkg)
+        engineLog.info("detached $pkg ($reason)" + if (fastDrop) " [fast]" else "", pkg)
         notifyChanged()
         return mapOf("ok" to true, "pkg" to pkg, "detached" to true)
     }
@@ -468,16 +496,21 @@ class RuntimeManager(
         notifyChanged()
     }
 
-    /** Watcher callback: prunes all sessions whose pids are no longer alive. */
+    /** Watcher callback: prunes sessions whose pids are gone or whose frida transport has died. */
     @Synchronized
     fun pruneDeadSessions(alivePids: Set<Int>, nowMs: Long) {
+        var changed = false
         for (rt in runtimes.values.toList()) {
             for (s in rt.sessions.values.toList()) {
-                if (shouldPruneSession(s.createdAt, nowMs, s.pid, alivePids)) {
+                if (isSessionDetached(s)) {
+                    dropDeadSessionLocked(rt, s, "frida session detached", "Frida 会话已失效，请重新注入目标应用")
+                    changed = true
+                } else if (shouldPruneSession(s.createdAt, nowMs, s.pid, alivePids)) {
                     pruneDeadSession(rt.pkg, s.sessionId, "pid ${s.pid} gone")
                 }
             }
         }
+        if (changed) notifyChanged()
     }
 
     /** Called after the frida-server connection is re-established: old sessions are gone. */
@@ -523,6 +556,53 @@ class RuntimeManager(
         if (detachNative) runCatching { engine.detach(sessionId) }
     }
 
+    /** Fast local check: has the native Frida session been detached / its transport closed? */
+    private fun isSessionDetached(session: SessionState): Boolean =
+        runCatching { engine.sessionIsDetached(session.sessionId) }.getOrDefault(true)
+
+    /** Removes a dead Frida session and publishes the state change; caller handles notifyChanged(). */
+    private fun dropDeadSessionLocked(rt: AppRuntime, session: SessionState, detail: String, errorText: String) {
+        cleanupSession(rt, session.sessionId, detachNative = true)
+        engineLog.warn("pruned dead session: ${rt.pkg} pid=${session.pid} ($detail)", rt.pkg)
+        eventBus.emit(
+            "detached",
+            mapOf(
+                "pkg" to rt.pkg, "pid" to session.pid, "reason" to REASON_CONNECTION_TERMINATED,
+                "reasonName" to "session_dead", "crash" to "",
+            ),
+        )
+        if (rt.sessions.isEmpty()) rt.lastError = errorText
+    }
+
+    /**
+     * Drops every session whose underlying frida connection is gone. This closes the
+     * gap where frida-core fails with "The connection is closed" but never delivers a
+     * detached signal (or the signal handler hasn't run yet), which used to leave
+     * `app_pid` reporting attached forever and every script call timing out.
+     */
+    @Synchronized
+    private fun pruneDetachedSessionsLocked(pkg: String? = null): Int {
+        var pruned = 0
+        for (rt in runtimes.values.toList()) {
+            if (pkg != null && rt.pkg != pkg) continue
+            for (session in rt.sessions.values.toList()) {
+                if (isSessionDetached(session)) {
+                    dropDeadSessionLocked(rt, session, "frida session detached", "Frida 会话已失效，请重新注入目标应用")
+                    pruned++
+                }
+            }
+        }
+        if (pruned > 0) notifyChanged()
+        return pruned
+    }
+
+    /** Public lock-safe health sweep used by long-running tools (e.g. dex dump). */
+    fun pruneDetachedSessionsForPkg(pkg: String): Int = pruneDetachedSessionsLocked(pkg)
+
+    /** Watcher helper: sweep all dead sessions even when no app is enabled. */
+    @Synchronized
+    fun sweepDetachedSessions(): Int = pruneDetachedSessionsLocked()
+
     // ---- script loading / hot reload ----------------------------------------
 
     private fun hasBundles(pkg: String): Boolean = buildBundles(pkg).isNotEmpty()
@@ -565,15 +645,29 @@ class RuntimeManager(
                 st.lastError = ""
                 st.lastErrorAt = 0L
             } catch (t: Throwable) {
-                failures++
-                val msg = (t.message ?: "script load failed").take(600)
-                engineLog.warn("script ${b.name} failed to load for ${rt.pkg}: $msg", rt.pkg, b.name)
+                val raw = t.message ?: "script load failed"
+                val msg = raw.take(600)
                 val st = stateOf(rt.pkg, b.name)
                 st.loadedPids.remove(session.pid)
                 st.lastError = msg
                 st.lastErrorAt = now
+                if (isSessionDeadError(raw) || isSessionDetached(session)) {
+                    engineLog.warn("script ${b.name} aborted for ${rt.pkg}: session is dead ($msg)", rt.pkg, b.name)
+                    throw CoreException("SESSION_DEAD", "Frida 会话已失效：$msg", "请重新注入目标应用")
+                }
+                failures++
+                engineLog.warn("script ${b.name} failed to load for ${rt.pkg}: $msg", rt.pkg, b.name)
+                // A failed script left enabled would be retried on every reload and
+                // can stall the whole script pipeline (e.g. repeated 5s load timeouts).
+                val autoDisabled = b.name != ScriptNames.GENERATED && runCatching {
+                    scriptManager.setEnabled(rt.pkg, b.name, false)
+                }.getOrDefault(false)
+                val recordMsg = if (autoDisabled) "$msg（已自动禁用该脚本）" else msg
+                if (autoDisabled) {
+                    engineLog.warn("script ${b.name} auto-disabled after load failure", rt.pkg, b.name)
+                }
                 val saved = recordSink.insert(
-                    Record(pkg = rt.pkg, pid = session.pid, type = "ERROR", subType = "load", script = b.name, result = msg)
+                    Record(pkg = rt.pkg, pid = session.pid, type = "ERROR", subType = "load", script = b.name, result = recordMsg)
                 )
                 eventBus.emit("record", saved.toMap())
             }
@@ -599,19 +693,49 @@ class RuntimeManager(
      */
     @Synchronized
     fun reloadScripts(pkg: String, names: Collection<String>?): Map<String, Any?> {
-        val rt = runtimes[pkg] ?: return mapOf("ok" to true, "pkg" to pkg, "reloaded" to 0, "failures" to 0, "attached" to false)
+        val hadSessions = runtimes[pkg]?.sessions?.isNotEmpty() == true
+        val pruned = pruneDetachedSessionsLocked(pkg)
+        val rt = runtimes[pkg]
+        if (rt == null || rt.sessions.isEmpty()) {
+            if (pruned > 0 || hadSessions) {
+                throw CoreException("SESSION_DEAD", "Frida 会话连接已断开，已移除失效会话", "请重新注入目标应用")
+            }
+            return mapOf("ok" to true, "pkg" to pkg, "reloaded" to 0, "failures" to 0, "attached" to false)
+        }
         var failures = 0
         var total = 0
+        var dead = 0
         for (session in rt.sessions.values.toList()) {
+            if (isSessionDetached(session)) {
+                dropDeadSessionLocked(rt, session, "frida session detached", "Frida 会话已失效，请重新注入目标应用")
+                dead++
+                continue
+            }
             val expected = buildBundles(pkg).count { names == null || it.name in names }
-            failures += loadScripts(rt, session, names)
-            total += expected
+            try {
+                failures += loadScripts(rt, session, names)
+                total += expected
+            } catch (e: CoreException) {
+                if (e.code == "SESSION_DEAD") {
+                    dropDeadSessionLocked(rt, session, "connection closed during reload", e.message ?: "Frida 会话已失效")
+                    dead++
+                    continue
+                }
+                throw e
+            }
         }
-        engineLog.info("hot reload $pkg: scripts=${names?.joinToString(",") ?: "*"} failures=$failures", pkg)
+        if (rt.sessions.isEmpty()) {
+            notifyChanged()
+            throw CoreException("SESSION_DEAD", "Frida 会话连接已断开，已移除失效会话", "请重新注入目标应用")
+        }
+        engineLog.info(
+            "hot reload $pkg: scripts=${names?.joinToString(",") ?: "*"} failures=$failures" + if (dead > 0) " deadSessions=$dead" else "",
+            pkg,
+        )
         notifyChanged()
         return mapOf(
             "ok" to true, "pkg" to pkg, "reloaded" to (total - failures),
-            "failures" to failures, "attached" to true,
+            "failures" to failures, "attached" to true, "deadSessions" to dead,
         )
     }
 
@@ -658,7 +782,10 @@ class RuntimeManager(
             return runtimeMap(pkg) + ("debounced" to true)
         }
         lastRelaunchAt[pkg] = now
-        detach(pkg, "relaunch")
+        // Relaunch kills the target anyway: drop old sessions without waiting on
+        // graceful script unload / detach so a stuck session cannot hit the 60s MCP
+        // timeout, then force-stop + launch below.
+        detachInternal(pkg, "relaunch", fastDrop = true)
         // Frida spawn injects before the app's Application starts. Some hardened
         // apps treat that as tampering and exit immediately, so safe launch
         // (cold start through the system launcher, then watcher attach) is the
@@ -923,6 +1050,7 @@ class RuntimeManager(
         } else {
             PackerProfiles.resolveId(packer, null)
         }
+        pruneDetachedSessionsForPkg(pkg)
         var rt = runtimes[pkg]
         if (rt == null || rt.sessions.isEmpty()) {
             attach(pkg, "dex-dump")
@@ -1070,16 +1198,19 @@ class RuntimeManager(
             )
         }
         val displayName = rawName.takeIf { it.isNotBlank() } ?: "test.js"
+        val pruned = pruneDetachedSessionsLocked(pkg)
         var rt = runtimes[pkg]
         if (rt == null || rt.sessions.isEmpty()) {
             try {
                 attach(pkg, "test")
             } catch (t: Throwable) {
                 val ce = t as? CoreException
+                val dead = pruned > 0 || ce?.code == "SESSION_DEAD"
                 return mapOf(
                     "ok" to false, "stage" to "attach",
+                    "code" to if (dead) "SESSION_DEAD" else (ce?.code ?: "ATTACH_FAILED"),
                     "error" to (ce?.message ?: t.message ?: "注入失败"),
-                    "hint" to (ce?.hint ?: ""),
+                    "hint" to if (dead) "Frida 会话已失效，请重新注入目标应用" else (ce?.hint ?: ""),
                 )
             }
             rt = runtimes[pkg]
@@ -1093,8 +1224,15 @@ class RuntimeManager(
         val loads = ArrayList<Pair<SessionState, Long>>()
         val captures = ArrayList<TestCapture>()
         var firstLoadError = ""
+        var firstLoadCode = ""
+        var dropped = false
         try {
             for (session in rt.sessions.values.toList()) {
+                if (isSessionDetached(session)) {
+                    dropDeadSessionLocked(rt, session, "frida session detached", "Frida 会话已失效，请重新注入目标应用")
+                    dropped = true
+                    continue
+                }
                 val cap = TestCapture()
                 try {
                     val sid = engine.loadScript(session.sessionId, source, "test:$displayName") { id ->
@@ -1103,13 +1241,26 @@ class RuntimeManager(
                     loads.add(session to sid)
                     captures.add(cap)
                 } catch (t: Throwable) {
-                    if (firstLoadError.isBlank()) firstLoadError = (t.message ?: "script load failed").take(600)
+                    val raw = t.message ?: "script load failed"
+                    if (isSessionDeadError(raw) || isSessionDetached(session)) {
+                        dropDeadSessionLocked(rt, session, "connection closed during test run", "Frida 会话已失效，请重新注入目标应用")
+                        dropped = true
+                        if (firstLoadError.isBlank()) {
+                            firstLoadError = "Frida 会话已失效：${raw.take(600)}"
+                            firstLoadCode = "SESSION_DEAD"
+                        }
+                        continue
+                    }
+                    if (firstLoadError.isBlank()) firstLoadError = raw.take(600)
                 }
             }
+            if (dropped) notifyChanged()
             if (loads.isEmpty()) {
                 return mapOf(
                     "ok" to false, "stage" to "load",
+                    "code" to firstLoadCode.ifBlank { "LOAD_FAILED" },
                     "error" to firstLoadError.ifBlank { "脚本加载失败" },
+                    "hint" to if (firstLoadCode == "SESSION_DEAD") "Frida 会话已失效，请重新注入目标应用" else "",
                     "loadedPids" to emptyList<Int>(),
                 )
             }
@@ -1536,6 +1687,15 @@ class RuntimeManager(
          * FridaSessionDetachReason has no separate CRASHED value (4 is CONNECTION_TERMINATED):
          * a crashed target is reported as PROCESS_TERMINATED with a non-empty crash summary.
          */
+        /** True when a frida-core error string means the session/transport is gone. */
+        fun isSessionDeadError(message: String): Boolean {
+            val m = message.lowercase()
+            return m.contains("session is detached") || m.contains("session not found") ||
+                m.contains("connection is closed") || m.contains("connection closed") ||
+                m.contains("transport") && (m.contains("closed") || m.contains("lost")) ||
+                m.contains("device lost")
+        }
+
         fun isCrashDetach(reason: Int, crash: String): Boolean =
             reason == REASON_PROCESS_TERMINATED && crash.isNotBlank()
 
@@ -1575,7 +1735,7 @@ class RuntimeManager(
                 m.contains("cancelled") || m.contains("canceled") ||
                 m.contains("frozen") || m.contains("freezer") ||
                 m.contains("not found") || m.contains("no such process") ||
-                m.contains("gone") ||
+                m.contains("gone") || m.contains("detached") ||
                 m.contains("connection") || m.contains("device lost")
         }
     }

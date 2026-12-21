@@ -239,34 +239,12 @@ class RecordSink(
         script: String? = null,
         level: String? = null,
         since: Long = 0L,
+        beforeId: Long = 0L,
         limit: Int = 200,
     ): List<Map<String, Any?>> {
-        val parts = ArrayList<String>()
-        val args = ArrayList<String>()
-        if (!pkg.isNullOrBlank()) {
-            parts.add("pkg = ?")
-            args.add(pkg)
-        }
-        if (!script.isNullOrBlank()) {
-            parts.add("script = ?")
-            args.add(script)
-        }
-        if (!level.isNullOrBlank()) {
-            parts.add("level = ?")
-            args.add(level)
-        }
-        if (since > 0) {
-            parts.add("ts >= ?")
-            args.add(since.toString())
-        }
-        val where = if (parts.isEmpty()) "1=1" else parts.joinToString(" AND ")
-        val n = limit.coerceIn(1, 1000)
-        args.add(n.toString())
+        val q = RecordSql.logsQuery(pkg, script, level, since, beforeId, limit)
         val out = ArrayList<Map<String, Any?>>()
-        db.rawQuery(
-            "SELECT id, ts, pkg, script, level, message FROM logs WHERE $where ORDER BY id DESC LIMIT ?",
-            args.toTypedArray(),
-        ).use { c ->
+        db.rawQuery(q.sql, q.args.toTypedArray()).use { c ->
             while (c.moveToNext()) {
                 out.add(
                     mapOf(

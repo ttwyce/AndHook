@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.25] — 2026-12-21
+
+- **修复 Issue #2：失效 Frida 会话不再卡死脚本工具，失败脚本不再堵塞脚本管线，补齐 log_list 游标分页**:
+  - **会话健康检测与失效清理**：JNI 新增 `nativeSessionIsDetached`（基于 `frida_session_is_detached`），创建/加载/卸载/销毁脚本和 detach 前先检查会话状态，会话失效时直接返回 `session is detached` 并跳过阻塞的 `*_sync` 调用；`nativeDetach`/`nativeDestroyScript` 对已失效会话不再等待 3 秒超时；新增原生引用计数保护，避免回调线程 detach 与写入线程操作并发释放会话/脚本对象。`RuntimeManager` 新增 `pruneDetachedSessionsLocked`，在 watcher 每 tick、脚本重载、试跑、attach、脱壳、relaunch 前清理失效会话并发布快照与 `detached` 事件，`app_pid`/状态不再长期误报 `attached`；`reloadScripts` / `script_test_run` 对失效会话返回明确 `SESSION_DEAD` 错误与“请重新注入目标应用”提示，不再固定等待 25 秒超时；watcher 在无启用应用或 frida-server 断开时也会清理失效会话。
+  - **失败脚本自动禁用**：用户脚本加载失败（非会话失效、非只读 `__generated__.js`）后自动把 `enabled` 置为 `false`，在引擎日志和 ERROR 记录中标记“已自动禁用该脚本”，避免失败脚本每次 reload 都被重试并阻塞后续脚本导入/试跑/开关操作；脚本修复后可在详情页重新启用。
+  - **`log_list` 支持 `beforeId` 分页**：`RecordSql.logsQuery` / `RecordSink.queryLogs` 新增 `beforeId`（SQL `id < ?`），`HookFacade` 的 `logList` 与 `scriptLogs` 透传该参数，MCP `log_list` 的 `beforeId` 游标现在能正确回溯历史日志；同步更新 `docs/MCP.md`。
+  - **同一包多 session 去重**：`ProcessMatch.targetPids` 默认只选择排序后的首选主进程；除显式开启子进程注入或配置了多 PID `processFilter` 外，自动挂载/手动启用只 attach 首选主进程，其他同名/同 UID 候选仅在首选 attach 失败时作为回退尝试，不再为同一应用同时挂多个同名进程；已有健康会话时 watcher 不再重复 attach 其他同名 PID。
+  - **`app_relaunch` 快速路径**：新增原生 `nativeDropSession`，在 force-stop 前直接从本地表移除非阻塞地丢弃旧会话与脚本对象；`RuntimeManager.relaunch` 改用 `fastDrop` detach（不再等待脚本 unload/会话 detach 的同步调用），即使旧会话已挂死也能在 60 秒 MCP 超时前完成 root force-stop + 启动，避免 `Broken pipe`。
+  - 测试：新增 Kotlin 测试覆盖 `SESSION_DEAD` 错误识别、默认单主进程目标选择、`logsQuery` 的 `beforeId` SQL/参数与 limit 上限；Kotlin **159 个测试全部通过**，Flutter **41 个测试全部通过**，`flutter analyze` 无问题，`frida_jni.c` 通过语法检查。版本升至 `0.2.25`（`pubspec.yaml` 0.2.25+27），MCP 工具数仍为 53。
+
 ## [0.2.24] — 2026-12-21
 
 - **性能优化：修复应用列表加载慢、进入应用详情页加载久、开关点击卡住**:

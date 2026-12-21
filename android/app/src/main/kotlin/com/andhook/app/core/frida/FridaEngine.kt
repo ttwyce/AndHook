@@ -104,6 +104,10 @@ class FridaEngine(private val logger: (String) -> Unit = {}) {
 
     fun detach(sessionId: Long): Boolean = FridaNative.detach(sessionId)
 
+    fun sessionIsDetached(sessionId: Long): Boolean = FridaNative.sessionIsDetached(sessionId)
+
+    fun dropSession(sessionId: Long): Boolean = FridaNative.dropSession(sessionId)
+
     fun spawn(deviceId: Long, program: String): Int {
         ensureInit()
         return FridaNative.spawn(deviceId, program)

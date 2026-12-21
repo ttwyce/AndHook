@@ -19,6 +19,16 @@ class DetachReasonTest {
     }
 
     @Test
+    fun sessionDeadErrorsAreRecognized() {
+        assertTrue(RuntimeManager.isSessionDeadError("The connection is closed"))
+        assertTrue(RuntimeManager.isSessionDeadError("session is detached"))
+        assertTrue(RuntimeManager.isSessionDeadError("session not found: 17"))
+        assertTrue(RuntimeManager.isSessionDeadError("device lost"))
+        assertFalse(RuntimeManager.isSessionDeadError("script load timed out after 5s"))
+        assertFalse(RuntimeManager.isSessionDeadError("SyntaxError: unexpected token"))
+    }
+
+    @Test
     fun crashIsProcessTerminatedWithCrashSummary() {
         assertTrue(RuntimeManager.isCrashDetach(3, "SIGSEGV"))
         assertFalse(RuntimeManager.isCrashDetach(3, ""))

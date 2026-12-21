@@ -109,6 +109,25 @@ class RecordQueryTest {
     }
 
     @Test
+    fun logsQuerySupportsBeforeIdCursor() {
+        val q = RecordSql.logsQuery(
+            pkg = "com.demo.app", script = "a.js", level = "error", since = 100L, beforeId = 15400L, limit = 3,
+        )
+        assertEquals(
+            "SELECT id, ts, pkg, script, level, message FROM logs WHERE pkg = ? AND script = ? AND level = ? AND ts >= ? AND id < ? ORDER BY id DESC LIMIT ?",
+            q.sql,
+        )
+        assertEquals(listOf("com.demo.app", "a.js", "error", "100", "15400", "3"), q.args)
+
+        val noCursor = RecordSql.logsQuery(limit = 20)
+        assertEquals("SELECT id, ts, pkg, script, level, message FROM logs WHERE 1=1 ORDER BY id DESC LIMIT ?", noCursor.sql)
+        assertEquals(listOf("20"), noCursor.args)
+
+        val clamped = RecordSql.logsQuery(pkg = "com.a", beforeId = 5L, limit = 99999)
+        assertEquals(listOf("com.a", "5", "1000"), clamped.args)
+    }
+
+    @Test
     fun sizeTrimDeleteAndUpdateStatements() {
         val size = RecordSql.sizeOf("com.a")
         assertTrue(size.sql.startsWith("SELECT COALESCE(SUM(LENGTH(params)"))

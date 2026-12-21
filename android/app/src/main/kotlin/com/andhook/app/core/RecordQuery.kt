@@ -187,6 +187,46 @@ object RecordSql {
         if (pkg.isNullOrBlank()) Sql("DELETE FROM $TABLE", emptyList())
         else Sql("DELETE FROM $TABLE WHERE pkg = ?", listOf(pkg))
 
+    /** Script/engine log list query; [beforeId] is a backward cursor (id < beforeId). */
+    fun logsQuery(
+        pkg: String? = null,
+        script: String? = null,
+        level: String? = null,
+        since: Long = 0L,
+        beforeId: Long = 0L,
+        limit: Int = 200,
+    ): Sql {
+        val parts = ArrayList<String>()
+        val args = ArrayList<String>()
+        if (!pkg.isNullOrBlank()) {
+            parts.add("pkg = ?")
+            args.add(pkg)
+        }
+        if (!script.isNullOrBlank()) {
+            parts.add("script = ?")
+            args.add(script)
+        }
+        if (!level.isNullOrBlank()) {
+            parts.add("level = ?")
+            args.add(level)
+        }
+        if (since > 0) {
+            parts.add("ts >= ?")
+            args.add(since.toString())
+        }
+        if (beforeId > 0) {
+            parts.add("id < ?")
+            args.add(beforeId.toString())
+        }
+        val where = if (parts.isEmpty()) "1=1" else parts.joinToString(" AND ")
+        val n = limit.coerceIn(1, 1000)
+        args.add(n.toString())
+        return Sql(
+            "SELECT id, ts, pkg, script, level, message FROM $LOGS_TABLE WHERE $where ORDER BY id DESC LIMIT ?",
+            args,
+        )
+    }
+
     fun updateState(marked: Boolean?, read: Boolean?, idCount: Int): Sql {
         val sets = ArrayList<String>()
         if (marked != null) sets.add("marked = ?")

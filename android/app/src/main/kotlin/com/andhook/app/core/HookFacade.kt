@@ -421,6 +421,7 @@ class HookFacade(private val context: Context) {
             script = a.str("script").takeIf { it.isNotBlank() },
             level = a.str("level").takeIf { it.isNotBlank() },
             since = a.long("since", 0L),
+            beforeId = a.long("beforeId", 0L),
             limit = a.int("limit", 200),
         ))
 
@@ -445,6 +446,7 @@ class HookFacade(private val context: Context) {
             script = a.str("script").takeIf { it.isNotBlank() },
             level = a.str("level").takeIf { it.isNotBlank() },
             since = a.long("since", 0L),
+            beforeId = a.long("beforeId", 0L),
             limit = a.int("limit", 200),
         ))
         "clearLogs" -> mapOf("ok" to true, "deleted" to recordSink.clearLogs())

@@ -105,6 +105,15 @@ object ProcessMatch {
     }
 
     /**
+     * PIDs that should be attached by default: a single primary main process unless
+     * the caller explicitly opted into multiple targets (subprocess injection or a
+     * multi-PID processFilter). Extra matched same-name PIDs remain fallback candidates
+     * inside RuntimeManager.attach and are only tried if the primary one fails.
+     */
+    fun targetPids(pids: List<Int>, explicitMulti: Boolean): List<Int> =
+        if (explicitMulti) pids else pids.take(1)
+
+    /**
      * Resolves target PIDs for [pkg]: an explicit [processFilter] overrides the default
      * package/UID matching (and may target subprocesses or renamed processes directly).
      */
@@ -231,10 +240,19 @@ class TargetWatcher(
     /** Must be called on the watcher worker thread. */
     private fun tick() {
         val settings = settingsProvider()
-        if (!server.serverInfo.connected) return
+        if (!server.serverInfo.connected) {
+            runtime.sweepDetachedSessions()
+            return
+        }
         val apps = runtime.enabledAppConfigs()
-        if (apps.isEmpty()) return
+        if (apps.isEmpty()) {
+            runtime.sweepDetachedSessions()
+            return
+        }
         val tickStartedAt = System.currentTimeMillis()
+        // Cheap native health check first: drop sessions whose frida connection died
+        // even if process enumeration is temporarily empty or fails.
+        runtime.sweepDetachedSessions()
         val procs = runtime.listProcesses()
         if (procs.isEmpty()) return
         val alivePids = procs.map { it.pid }.toSet()
@@ -266,7 +284,9 @@ class TargetWatcher(
             if (!cfg.autoAttach) continue
             val includeSub = settings.autoAttachSubprocess && cfg.autoAttachSubprocess
             val filter = cfg.processFilter
-            val pids = ProcessMatch.resolvePids(procs, pkg, includeSub, runtime.appUid(pkg), cfg.appName, filter)
+            val explicitMulti = filter.isNotBlank() || includeSub
+            val resolvedPids = ProcessMatch.resolvePids(procs, pkg, includeSub, runtime.appUid(pkg), cfg.appName, filter)
+            val pids = ProcessMatch.targetPids(resolvedPids, explicitMulti)
             val previous = lastPids[pkg]
             if (pids != previous) {
                 lastPids[pkg] = pids
@@ -303,7 +323,14 @@ class TargetWatcher(
             filterWaitLogged.remove("$pkg|$filter")
             if (fuse.isFused(pkg)) continue
             val attached = runtime.sessionPidsSnapshot(pkg)
-            val missing = pids.filter { it !in attached }
+            val missing = when {
+                explicitMulti -> pids.filter { it !in attached }
+                // Single-main mode: if this package already has a healthy session
+                // (including a fallback session after the preferred pid failed),
+                // do not keep creating sessions for other same-name processes.
+                attached.isNotEmpty() -> emptyList()
+                else -> pids
+            }
             if (missing.isEmpty()) continue
             val now = System.currentTimeMillis()
             val delaySec = InjectTimingRules.normalizeDelay(cfg.injectDelaySec)
@@ -347,7 +374,11 @@ class TargetWatcher(
             }
             infoLog("auto-attach $pkg started (pid=$key) [watcher]")
             try {
-                runtime.attach(pkg, "watcher", onlyPids = ready.toSet())
+                if (explicitMulti) {
+                    runtime.attach(pkg, "watcher", onlyPids = ready.toSet())
+                } else {
+                    runtime.attach(pkg, "watcher")
+                }
             } catch (t: Throwable) {
                 if (t is CoreException && t.code == "APP_FROZEN") {
                     if (frozenNotice[pkg] != key) {
