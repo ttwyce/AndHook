@@ -8,6 +8,7 @@ import com.andhook.app.core.EngineLog
 import com.andhook.app.core.EventBus
 import com.andhook.app.core.RecordSink
 import com.andhook.app.core.ScriptLog
+import com.andhook.app.core.toMap
 import com.andhook.app.core.model.AppConfig
 import com.andhook.app.core.model.InjectTimingRules
 import com.andhook.app.core.model.Record
