@@ -28,6 +28,7 @@ android {
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["appLabel"] = "AndHook"
 
         // First release ships arm64-v8a only (DESIGN §10).
         ndk {
@@ -64,7 +65,15 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Debug builds install side-by-side with the release app and have a
+            // distinct launcher label so they are easy to tell apart on device.
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "AndHook Debug"
+        }
         release {
+            manifestPlaceholders["appLabel"] = "AndHook"
             // Use the release keystore when CI provides key.properties, otherwise fall back
             // to the debug key so `flutter build apk --release` works out of the box.
             signingConfig = if (keystorePropertiesFile.exists()) {

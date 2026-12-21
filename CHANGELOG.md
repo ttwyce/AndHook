@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.21] — 2026-12-21
+
+- **修复梆梆加固企业版脱壳扫不到 DEX（基于 v0.2.20 诊断日志）**:
+  - 根因一：`RuntimeManager.dumpDexMemory` 加载脱壳脚本时没有拼接 `ScriptManager.prelude()`（frida-java-bridge prelude）。Frida 17 移除了全局 `Java`，导致脚本中 `collectDexFilePaths()` 的 `Java.perform` 静默失败，类加载器路径始终为空（日志 `pathSent=0`）。现在脱壳脚本与用户脚本一样在 `prelude` 开启时注入 Java 桥，并在统计中输出 `javaReady`。
+  - 类加载器枚举增强：在 Path/Dex/DelegateLast/InMemoryDexClassLoader 之外，通过 `Java.enumerateLoadedClasses` 查找自定义 `BaseDexClassLoader` 子类；读取 `dexElements.dexFile` 与 `Element.path`；同时通过 `ActivityThread` 遍历应用自身 files/cache/code_cache 目录中的 `*.dex` 文件（最多 4000 项），并收集内存映射中的 `.dex` 文件路径。
+  - 内存扫描：将单区间上限从 2 GB 提升到 16 GB（仍受 48 秒预算约束），优先扫描匿名/memfd/app-data/vdex 区间；`map_list` 大小估算现在会遍历 map items 找出最大 `offset+size`（不再只取 map_list 表尾），支持数据区不在 map_list 前的 DEX。
+  - 梆梆命中修复：标准魔数命中若因字节序、头大小、文件大小、表边界或版本号失效，不再直接丢弃，而是在 `bangcle` 策略下估算大小并交给 `DexHeaderRepair` 修复（`repairAttempts`）；`.dex` 文件即使魔数被抹掉也会尝试修复。每个标准候选的拒绝原因分类计数（`rejectVersion/rejectHeader/rejectTable/rejectRange`）、`skippedRanges/skippedLargeRanges`、`pathFiles/pathsFound/mappedDexPaths/appDataDexFiles`、JS 侧 `invalid` 与采集器 `firstInvalid` 样本现在都会写入软件内日志统计，便于下一份日志定位。
+  - **构建 Debug 包**：Release 工作流现在除 release APK 外同时构建并发布 `AndHook-<tag>-debug-arm64-v8a.apk`（含 `.sha256`）；debug 构建使用独立包名 `com.andhook.app.debug`、版本后缀 `-debug` 和桌面名称 **AndHook Debug**，可与正式版共存，方便手机端调试（CI 仍上传 debug APK artifact）。
+  - 版本升至 `0.2.21`（`pubspec.yaml` 0.2.21+23），MCP 工具数仍为 53；Kotlin **147 个测试全部通过**，Flutter 34 个测试全部通过，`flutter analyze` 无问题；生成的脱壳 JS 通过 Node 语法检查。
+
 ## [0.2.20] — 2026-12-21
 
 - **修复「重启应用」导致部分应用闪退（尤其是中国移动等加固/反调试应用）**:
@@ -233,4 +243,5 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 [0.2.0]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.0
 [0.2.18]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.18
 [0.2.19]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.19
+[0.2.21]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.21
 [0.2.20]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.20

@@ -89,6 +89,9 @@ jobs:
       - name: Build release APK
         run: flutter build apk --release --target-platform android-arm64
 
+      - name: Build debug APK
+        run: flutter build apk --debug --target-platform android-arm64
+
       - name: Print APK signer certificate
         run: |
           set -euo pipefail
@@ -101,6 +104,9 @@ jobs:
           NAME="AndHook-${GITHUB_REF_NAME}-arm64-v8a.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "dist/${NAME}"
           (cd dist && sha256sum "${NAME}" > "${NAME}.sha256")
+          DEBUG_NAME="AndHook-${GITHUB_REF_NAME}-debug-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-debug.apk "dist/${DEBUG_NAME}"
+          (cd dist && sha256sum "${DEBUG_NAME}" > "${DEBUG_NAME}.sha256")
           ls -lh dist
 
       - name: Upload artifact

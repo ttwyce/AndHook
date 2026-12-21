@@ -817,7 +817,15 @@ class RuntimeManager(
         val collector = DexDumpCollector(jobId, pkg, session.pid, tempDir, packer = resolvedPacker)
         var scriptId = -1L
         try {
-            engine.loadScript(session.sessionId, DexDumpScript.build(jobId, resolvedPacker), "dex-dump:$jobId") { id ->
+            val rawScript = DexDumpScript.build(jobId, resolvedPacker, pkg)
+            // Frida 17 removed the global Java bridge; classloader/app-data DEX
+            // path discovery needs the same prelude used by user scripts.
+            val scriptSource = if (settingsProvider().prelude) {
+                scriptManager.compose(scriptManager.prelude(), rawScript)
+            } else {
+                rawScript
+            }
+            engine.loadScript(session.sessionId, scriptSource, "dex-dump:$jobId") { id ->
                 scriptId = id
                 dexDumpCaptures[id] = DexDumpCapture(collector, session.sessionId)
             }

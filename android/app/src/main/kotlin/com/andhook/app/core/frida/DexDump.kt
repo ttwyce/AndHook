@@ -17,15 +17,16 @@ object DexDumpScript {
     const val MAX_DEX_BYTES = 64 * 1024 * 1024
     const val MAX_TOTAL_BYTES = 128 * 1024 * 1024
     const val MAX_FILES = 50
-    const val MAX_RANGE_BYTES = 2048L * 1024 * 1024
+    const val MAX_RANGE_BYTES = 16L * 1024 * 1024 * 1024
     const val SCAN_BUDGET_MS = 40_000L
     const val STANDARD_BUDGET_MS = 22_000L
     const val BANGCLE_SCAN_BUDGET_MS = 48_000L
     const val BANGCLE_STANDARD_BUDGET_MS = 18_000L
     const val CHUNK_BYTES = 16 * 1024 * 1024
 
-    fun build(jobId: String, packer: String = PackerProfiles.AUTO): String {
+    fun build(jobId: String, packer: String = PackerProfiles.AUTO, pkg: String = ""): String {
         val id = JSONObject.quote(jobId)
+        val pkgLit = JSONObject.quote(pkg)
         val resolved = PackerProfiles.resolveId(packer, null)
         val bangcle = resolved == PackerProfiles.BANGCLE
         val totalBudget = if (bangcle) BANGCLE_SCAN_BUDGET_MS else SCAN_BUDGET_MS
@@ -34,6 +35,7 @@ object DexDumpScript {
         return """
 (function () {
   var jobId = $id;
+  var PKG = $pkgLit;
   var PROFILE = $profileLit;
   var BANGCLE = $bangcle;
   var MAX_DEX = $MAX_DEX_BYTES;
@@ -48,9 +50,12 @@ object DexDumpScript {
   var standardDeadline = startedAt + STANDARD_BUDGET;
   var stats = {
     ranges: 0, scannedBytes: 0, skippedRanges: 0, skippedLargeRanges: 0,
-    found: 0, deepCandidates: 0, deepInvalid: 0,
-    sent: 0, sentBytes: 0, pathSent: 0, truncated: 0, invalid: 0, errors: 0, timedOut: false,
-    profile: PROFILE, corruptMagicHits: 0
+    found: 0, deepCandidates: 0, deepInvalid: 0, repairAttempts: 0,
+    sent: 0, sentBytes: 0, pathSent: 0, pathFiles: 0, mappedDexPaths: 0,
+    appDataDexFiles: 0, classLoaders: 0, javaReady: (typeof Java !== 'undefined'),
+    truncated: 0, invalid: 0, errors: 0, timedOut: false,
+    profile: PROFILE, corruptMagicHits: 0,
+    rejectVersion: 0, rejectHeader: 0, rejectTable: 0, rejectRange: 0
   };
   var seen = {};
   var seenDeep = {};
@@ -88,41 +93,107 @@ object DexDumpScript {
     return score;
   }
 
+  function reject(code) {
+    stats.invalid++;
+    var k = 'reject' + code;
+    stats[k] = (stats[k] || 0) + 1;
+  }
+
+  // Estimates a DEX candidate size from map_list (including data items) or
+  // header file_size. Used for damaged headers and deep-search candidates.
+  function estimateSize(basePtr, rangeEnd) {
+    try {
+      var mapOff = basePtr.add(0x34).readU32();
+      if (mapOff >= 0x70 && mapOff < MAX_DEX) {
+        var mapPtr = basePtr.add(mapOff);
+        if (mapPtr.add(4).compare(rangeEnd) <= 0) {
+          var mapSize = mapPtr.readU32();
+          if (mapSize >= 2 && mapSize <= 2000) {
+            var endOff = mapOff + 4 + mapSize * 12;
+            if (endOff >= 0x70 && endOff <= MAX_DEX && basePtr.add(endOff).compare(rangeEnd) <= 0) {
+              var maxEnd = endOff;
+              for (var mi = 0; mi < mapSize; mi++) {
+                var itemPtr = mapPtr.add(4 + mi * 12);
+                if (itemPtr.add(12).compare(rangeEnd) > 0) break;
+                var itemSize = itemPtr.add(4).readU32();
+                var itemOff = itemPtr.add(8).readU32();
+                if (itemSize <= MAX_DEX && itemOff < MAX_DEX) {
+                  var candidate = itemOff + itemSize;
+                  if (candidate > maxEnd && candidate <= MAX_DEX && basePtr.add(candidate).compare(rangeEnd) <= 0) {
+                    maxEnd = candidate;
+                  }
+                }
+              }
+              if (maxEnd >= 0x70) return maxEnd;
+            }
+          }
+        }
+      }
+    } catch (eMap) {}
+    try {
+      var fileSize = basePtr.add(0x20).readU32();
+      if (fileSize >= 0x70 && fileSize <= MAX_DEX && basePtr.add(fileSize).compare(rangeEnd) <= 0) return fileSize;
+    } catch (eSize) {}
+    return 0;
+  }
+
+  function sendCandidate(basePtr, realSize, deep, source) {
+    if (realSize < 0x70) return 0;
+    if (realSize > MAX_DEX) { stats.truncated++; return 0; }
+    var key = basePtr.toString() + ':' + realSize;
+    if (seen[key] || seenDeep[key]) return 0;
+    if (deep) seenDeep[key] = true; else seen[key] = true;
+    if (sentFiles >= MAX_FILES || sentBytes + realSize > MAX_TOTAL) { stats.truncated++; return 0; }
+    var bytes = null;
+    try { bytes = Memory.readByteArray(basePtr, realSize); } catch (eRead) { stats.errors++; return 0; }
+    if (!bytes) { stats.errors++; return 0; }
+    send({ type: 'ah_dex_dump', jobId: jobId, address: basePtr.toString(), size: realSize, deep: deep, source: source }, bytes);
+    sentFiles++;
+    sentBytes += realSize;
+    stats.sent = sentFiles;
+    stats.sentBytes = sentBytes;
+    return 1;
+  }
+
+  function retryWithRepair(hitPtr, rangeEnd, reason) {
+    stats['reject' + reason] = (stats['reject' + reason] || 0) + 1;
+    if (!BANGCLE) { stats.invalid++; return; }
+    var realSize = estimateSize(hitPtr, rangeEnd);
+    if (realSize <= 0) { stats.invalid++; return; }
+    var key = hitPtr.toString() + ':' + realSize;
+    if (seen[key] || seenDeep[key]) { stats.invalid++; return; }
+    stats.repairAttempts++;
+    stats.deepCandidates++;
+    if (sendCandidate(hitPtr, realSize, true, 'repair') !== 1) stats.invalid++;
+  }
+
   function checkHit(hitPtr, rangeEnd) {
     try {
-      if (hitPtr.add(0x70).compare(rangeEnd) > 0) { stats.invalid++; return; }
+      if (hitPtr.add(0x70).compare(rangeEnd) > 0) { reject('Range'); return; }
       var b4 = hitPtr.add(4).readU8(), b5 = hitPtr.add(5).readU8(), b6 = hitPtr.add(6).readU8();
-      if (b4 < 0x30 || b4 > 0x39 || b5 < 0x30 || b5 > 0x39 || b6 < 0x30 || b6 > 0x39) { stats.invalid++; return; }
+      if (b4 < 0x30 || b4 > 0x39 || b5 < 0x30 || b5 > 0x39 || b6 < 0x30 || b6 > 0x39) {
+        retryWithRepair(hitPtr, rangeEnd, 'Version'); return;
+      }
       var ver = (b4 - 0x30) * 100 + (b5 - 0x30) * 10 + (b6 - 0x30);
-      if (ver < 35 || ver > 41) { stats.invalid++; return; }
+      if (ver < 35 || ver > 41) { retryWithRepair(hitPtr, rangeEnd, 'Version'); return; }
       var fileSize = hitPtr.add(0x20).readU32();
       var headerSize = hitPtr.add(0x24).readU32();
       var endian = hitPtr.add(0x28).readU32();
-      if (endian !== 0x12345678 || headerSize < 0x70 || fileSize < 0x70) { stats.invalid++; return; }
-      if (headerSize > fileSize) { stats.invalid++; return; }
+      if (endian !== 0x12345678 || headerSize < 0x70 || fileSize < 0x70 || fileSize > MAX_DEX || headerSize > fileSize) {
+        retryWithRepair(hitPtr, rangeEnd, 'Header'); return;
+      }
       var strSize = hitPtr.add(0x38).readU32(), strOff = hitPtr.add(0x3c).readU32();
       var typeSize = hitPtr.add(0x40).readU32(), typeOff = hitPtr.add(0x44).readU32();
       var protoSize = hitPtr.add(0x48).readU32(), protoOff = hitPtr.add(0x4c).readU32();
       var fieldSize = hitPtr.add(0x50).readU32(), fieldOff = hitPtr.add(0x54).readU32();
       var methodSize = hitPtr.add(0x58).readU32(), methodOff = hitPtr.add(0x5c).readU32();
       var classDefsSize = hitPtr.add(0x60).readU32(), classDefsOff = hitPtr.add(0x64).readU32();
-      if (strSize <= 0 || typeSize <= 0 || classDefsSize <= 0) { stats.invalid++; return; }
-      if (badTable(strOff, strSize, 4, fileSize) || badTable(typeOff, typeSize, 4, fileSize)) { stats.invalid++; return; }
-      if (badTable(protoOff, protoSize, 12, fileSize) || badTable(fieldOff, fieldSize, 8, fileSize)) { stats.invalid++; return; }
-      if (badTable(methodOff, methodSize, 8, fileSize) || badTable(classDefsOff, classDefsSize, 32, fileSize)) { stats.invalid++; return; }
-      if (fileSize > MAX_DEX) { stats.truncated++; return; }
-      if (hitPtr.add(fileSize).compare(rangeEnd) > 0) { stats.invalid++; return; }
-      var key = hitPtr.toString() + ':' + fileSize;
-      if (seen[key]) return;
-      seen[key] = true;
-      if (sentFiles >= MAX_FILES || sentBytes + fileSize > MAX_TOTAL) { stats.truncated++; return; }
-      var bytes = Memory.readByteArray(hitPtr, fileSize);
-      if (!bytes) { stats.errors++; return; }
-      send({ type: 'ah_dex_dump', jobId: jobId, address: hitPtr.toString(), size: fileSize, deep: false, source: 'memory' }, bytes);
-      sentFiles++;
-      sentBytes += fileSize;
-      stats.sent = sentFiles;
-      stats.sentBytes = sentBytes;
+      if (strSize <= 0 || typeSize <= 0 || classDefsSize <= 0) { retryWithRepair(hitPtr, rangeEnd, 'Table'); return; }
+      if (badTable(strOff, strSize, 4, fileSize) || badTable(typeOff, typeSize, 4, fileSize)) { retryWithRepair(hitPtr, rangeEnd, 'Table'); return; }
+      if (badTable(protoOff, protoSize, 12, fileSize) || badTable(fieldOff, fieldSize, 8, fileSize)) { retryWithRepair(hitPtr, rangeEnd, 'Table'); return; }
+      if (badTable(methodOff, methodSize, 8, fileSize) || badTable(classDefsOff, classDefsSize, 32, fileSize)) { retryWithRepair(hitPtr, rangeEnd, 'Table'); return; }
+      if (hitPtr.add(fileSize).compare(rangeEnd) > 0) { retryWithRepair(hitPtr, rangeEnd, 'Range'); return; }
+      sendCandidate(hitPtr, fileSize, false, 'memory');
     } catch (e) {
       stats.errors++;
     }
@@ -130,49 +201,24 @@ object DexDumpScript {
 
   function checkDeepHit(basePtr, rangeEnd, relaxedEndian) {
     try {
-      if (basePtr.add(0x70).compare(rangeEnd) > 0) { stats.deepInvalid++; return; }
+      if (basePtr.add(0x70).compare(rangeEnd) > 0) { stats.deepInvalid++; return false; }
       var endian = basePtr.add(0x28).readU32();
-      if (!relaxedEndian && endian !== 0x12345678 && endian !== 0x78563412) { stats.deepInvalid++; return; }
+      if (!relaxedEndian && endian !== 0x12345678 && endian !== 0x78563412) { stats.deepInvalid++; return false; }
       var strSize = basePtr.add(0x38).readU32();
       var typeSize = basePtr.add(0x40).readU32();
       var classSize = basePtr.add(0x60).readU32();
       if (strSize <= 0 || strSize > 5000000 || typeSize <= 0 || typeSize > 1000000 ||
-          classSize <= 0 || classSize > 1000000) { stats.deepInvalid++; return; }
-      var realSize = 0;
-      try {
-        var mapOff = basePtr.add(0x34).readU32();
-        if (mapOff >= 0x70 && mapOff < MAX_DEX) {
-          var mapPtr = basePtr.add(mapOff);
-          if (mapPtr.add(4).compare(rangeEnd) <= 0) {
-            var mapSize = mapPtr.readU32();
-            if (mapSize >= 2 && mapSize <= 2000) {
-              var endOff = mapOff + 4 + mapSize * 12;
-              if (endOff >= 0x70 && endOff <= MAX_DEX && basePtr.add(endOff).compare(rangeEnd) <= 0) realSize = endOff;
-            }
-          }
-        }
-      } catch (eMap) {}
-      if (realSize === 0) {
-        var fileSize = basePtr.add(0x20).readU32();
-        if (fileSize >= 0x70 && fileSize <= MAX_DEX && basePtr.add(fileSize).compare(rangeEnd) <= 0) realSize = fileSize;
-      }
-      if (realSize === 0) { stats.deepInvalid++; return; }
-      if (realSize > MAX_DEX) { stats.truncated++; return; }
+          classSize <= 0 || classSize > 1000000) { stats.deepInvalid++; return false; }
+      var realSize = estimateSize(basePtr, rangeEnd);
+      if (realSize <= 0) { stats.deepInvalid++; return false; }
+      if (realSize > MAX_DEX) { stats.truncated++; return false; }
       var key = basePtr.toString() + ':' + realSize;
-      if (seenDeep[key] || seen[key]) return;
-      seenDeep[key] = true;
+      if (seenDeep[key] || seen[key]) return false;
       stats.deepCandidates++;
-      if (sentFiles >= MAX_FILES || sentBytes + realSize > MAX_TOTAL) { stats.truncated++; return; }
-      var bytes = Memory.readByteArray(basePtr, realSize);
-      if (!bytes) { stats.errors++; return; }
-      send({ type: 'ah_dex_dump', jobId: jobId, address: basePtr.toString(), size: realSize, deep: true, source: 'memory' }, bytes);
-      sentFiles++;
-      sentBytes += realSize;
-      stats.sent = sentFiles;
-      stats.sentBytes = sentBytes;
-      return true;
+      return sendCandidate(basePtr, realSize, true, 'memory') === 1;
     } catch (e) {
       stats.errors++;
+      return false;
     }
   }
 
@@ -199,38 +245,65 @@ object DexDumpScript {
     return true;
   }
 
-  function collectDexFilePaths() {
+  function collectClassLoaderPaths() {
     var paths = {};
     try {
+      if (typeof Java === 'undefined') return paths;
       Java.perform(function () {
         var Base = null;
         try { Base = Java.use('dalvik.system.BaseDexClassLoader'); } catch (eBase) {}
-        var names = ['dalvik.system.BaseDexClassLoader', 'dalvik.system.PathClassLoader',
-          'dalvik.system.DexClassLoader', 'dalvik.system.DelegateLastClassLoader'];
+        var loaderNames = {};
+        var seeds = ['dalvik.system.BaseDexClassLoader', 'dalvik.system.PathClassLoader',
+          'dalvik.system.DexClassLoader', 'dalvik.system.DelegateLastClassLoader',
+          'dalvik.system.InMemoryDexClassLoader'];
+        for (var si = 0; si < seeds.length; si++) loaderNames[seeds[si]] = true;
+        // Custom packers (Bangcle enterprise etc.) may use a BaseDexClassLoader
+        // subclass that is not in the fixed seed list; enumerate loaded loader classes.
+        try {
+          Java.enumerateLoadedClasses({
+            onMatch: function (name) {
+              if (name.indexOf('ClassLoader') >= 0 || /DexLoader|Secneo|bangcle|ijiami|nagaprotect/i.test(name)) {
+                loaderNames[name] = true;
+              }
+            },
+            onComplete: function () {}
+          });
+        } catch (eEnum) {}
+        function addPath(p) { if (p) paths[String(p)] = true; }
         function add(loader) {
+          stats.classLoaders++;
           try {
             var target = loader;
             if (Base) { try { target = Java.cast(loader, Base); } catch (eCast) {} }
-            var pathList = target.pathList.value;
+            var pathList = null;
+            try { pathList = target.pathList.value; } catch (ePL) {}
             if (!pathList) return;
-            var elems = pathList.dexElements.value;
+            var elems = null;
+            try { elems = pathList.dexElements.value; } catch (eEl) {}
             if (!elems) return;
             for (var i = 0; i < elems.length; i++) {
               try {
                 var el = elems[i];
-                var df = el.dexFile.value;
-                if (!df) continue;
-                var p = null;
-                try { p = df.getPath(); } catch (e1) {}
-                if (!p) { try { p = df.getName(); } catch (e2) {} }
-                if (p) paths[String(p)] = true;
+                var df = null;
+                try { df = el.dexFile.value; } catch (eDf) {}
+                if (df) {
+                  var p = null;
+                  try { p = df.getPath(); } catch (e1) {}
+                  if (!p) { try { p = df.getName(); } catch (e2) {} }
+                  if (p) addPath(p);
+                }
+                // Some Android versions keep the source File directly on Element.
+                try {
+                  var pf = el.path.value;
+                  if (pf && pf.getAbsolutePath) addPath(pf.getAbsolutePath());
+                } catch (eElPath) {}
               } catch (e3) {}
             }
           } catch (e4) {}
         }
-        for (var n = 0; n < names.length; n++) {
+        for (var name in loaderNames) {
           try {
-            Java.choose(names[n], {
+            Java.choose(name, {
               onMatch: function (inst) { add(inst); },
               onComplete: function () {}
             });
@@ -241,14 +314,71 @@ object DexDumpScript {
     return paths;
   }
 
+  // Packer shells often decrypt DEX files into the app's own files/cache dir
+  // before loading them; walk those dirs (without root) for *.dex files.
+  function collectAppDataDexPaths() {
+    var paths = {};
+    try {
+      if (typeof Java === 'undefined') return paths;
+      Java.perform(function () {
+        var FileCls = Java.use('java.io.File');
+        var roots = [];
+        try {
+          var ActivityThread = Java.use('android.app.ActivityThread');
+          var app = ActivityThread.currentApplication();
+          if (app) {
+            var ctx = app.getApplicationContext();
+            try { roots.push(String(ctx.getFilesDir().getAbsolutePath())); } catch (e1) {}
+            try { roots.push(String(ctx.getCacheDir().getAbsolutePath())); } catch (e2) {}
+            try { roots.push(String(ctx.getCodeCacheDir().getAbsolutePath())); } catch (e3) {}
+          }
+        } catch (eApp) {}
+        if (PKG) {
+          roots.push('/data/user/0/' + PKG + '/files');
+          roots.push('/data/user/0/' + PKG + '/cache');
+          roots.push('/data/data/' + PKG + '/files');
+          roots.push('/data/data/' + PKG + '/cache');
+        }
+        var visited = 0;
+        var seenRoots = {};
+        function walk(path, depth) {
+          if (!path || seenRoots[path] || visited >= 4000 || depth > 4) return;
+          seenRoots[path] = true;
+          var dir = null;
+          var list = null;
+          try { dir = FileCls.${'$'}new(path); list = dir.listFiles(); } catch (eL) { return; }
+          if (!list) return;
+          for (var i = 0; i < list.length && visited < 4000; i++) {
+            visited++;
+            try {
+              var f = list[i];
+              var name = String(f.getName());
+              if (f.isDirectory()) {
+                if (name === 'lib' || name === 'oat' || name === 'app_webview' ||
+                    name === 'databases' || name === 'shared_prefs') continue;
+                walk(String(f.getAbsolutePath()), depth + 1);
+              } else if (/\.dex$/i.test(name)) {
+                paths[String(f.getAbsolutePath())] = true;
+                stats.appDataDexFiles++;
+              }
+            } catch (eF) {}
+          }
+        }
+        for (var r = 0; r < roots.length; r++) walk(roots[r], 0);
+      });
+    } catch (e7) {}
+    return paths;
+  }
+
   function tryPathFile(path) {
-    if (!path || seenPaths[path]) return;
-    seenPaths[path] = true;
-    var lower = String(path).toLowerCase();
+    var clean = String(path || '').replace(/\s+\(deleted\)$/, '');
+    if (!clean || seenPaths[clean]) return;
+    seenPaths[clean] = true;
+    var lower = clean.toLowerCase();
     if (/\.(apk|jar|zip|apex|so|oat|art|vdex|odex)$/.test(lower)) return;
     var f = null;
     try {
-      f = new File(path, 'rb');
+      f = new File(clean, 'rb');
       f.seek(0, File.SEEK_END);
       var total = f.tell();
       if (total < 0x70) return;
@@ -270,9 +400,16 @@ object DexDumpScript {
         out.set(new Uint8Array(chunks[i]), offset);
         offset += chunks[i].byteLength;
       }
-      if (out[0] !== 0x64 || out[1] !== 0x65 || out[2] !== 0x78 || out[3] !== 0x0a) return;
+      stats.pathFiles++;
+      var hasMagic = out[0] === 0x64 && out[1] === 0x65 && out[2] === 0x78 && out[3] === 0x0a;
+      var deep = false;
+      if (!hasMagic) {
+        // Only try header repair for explicit .dex files written by a packer.
+        if (!/\.dex$/i.test(lower)) return;
+        deep = true;
+      }
       if (sentFiles >= MAX_FILES || sentBytes + total > MAX_TOTAL) { stats.truncated++; return; }
-      send({ type: 'ah_dex_dump', jobId: jobId, address: path, size: total, deep: false, source: 'path' }, out.buffer);
+      send({ type: 'ah_dex_dump', jobId: jobId, address: clean, size: total, deep: deep, source: 'path' }, out.buffer);
       sentFiles++;
       sentBytes += total;
       stats.sent = sentFiles;
@@ -286,16 +423,16 @@ object DexDumpScript {
   }
 
   try {
-    // 1) Decrypted DEX files that are still on disk (DexClassLoader paths)
+    var diskPaths = {};
     try {
-      var paths = collectDexFilePaths();
-      for (var p in paths) {
-        if (Date.now() >= totalDeadline) { stats.timedOut = true; break; }
-        tryPathFile(p);
-      }
+      stats.javaReady = (typeof Java !== 'undefined');
+      var loaderPaths = collectClassLoaderPaths();
+      for (var lp in loaderPaths) diskPaths[lp] = true;
+      var appPaths = collectAppDataDexPaths();
+      for (var ap in appPaths) diskPaths[ap] = true;
     } catch (ePaths) { stats.errors++; }
 
-    // 2) Enumerate readable memory ranges; prioritize anonymous / memfd / app-data mappings.
+    // 1) Enumerate readable memory ranges; prioritize anonymous / memfd / app-data mappings.
     var targets = [];
     var seenRange = {};
     function addRanges(spec) {
@@ -311,6 +448,10 @@ object DexDumpScript {
         var file = r.file;
         if (file && file.path && isSkippedFile(file.path)) { stats.skippedRanges++; continue; }
         if (r.size > MAX_RANGE) { stats.skippedLargeRanges++; stats.skippedRanges++; continue; }
+        if (file && file.path && /\.dex(\s+\(deleted\))?$/i.test(file.path)) {
+          stats.mappedDexPaths++;
+          if (!/\s+\(deleted\)$/.test(file.path)) diskPaths[file.path] = true;
+        }
         targets.push(r);
       }
     }
@@ -319,6 +460,13 @@ object DexDumpScript {
     addRanges('rwx');
     targets.sort(function (a, b) { return rangePriority(b) - rangePriority(a); });
     stats.ranges = targets.length;
+
+    // 2) Decrypted DEX files still on disk (classloader paths, app data, mapped .dex files).
+    stats.pathsFound = Object.keys(diskPaths).length;
+    for (var p in diskPaths) {
+      if (Date.now() >= totalDeadline) { stats.timedOut = true; break; }
+      tryPathFile(p);
+    }
 
     // Pass 1: standard DEX magic, limited to STANDARD_BUDGET so deep search still gets time.
     for (var s = 0; s < targets.length; s++) {
@@ -411,6 +559,7 @@ class DexDumpCollector(
     private var invalidDex = 0
     private var repaired = 0
     private var writeErrors = 0
+    private var firstInvalid = ""
     private var jsStats: JSONObject = JSONObject()
     private val startedAt = System.currentTimeMillis()
 
@@ -456,7 +605,10 @@ class DexDumpCollector(
     private fun onDex(payload: JSONObject, data: ByteArray?) {
         if (payload.optString("jobId", "") != jobId) return
         if (data == null || data.isEmpty()) {
-            synchronized(lock) { invalidDex++ }
+            synchronized(lock) {
+                invalidDex++
+                if (firstInvalid.isBlank()) firstInvalid = "empty data in payload"
+            }
             return
         }
         val address = payload.optString("address", "")
@@ -466,7 +618,10 @@ class DexDumpCollector(
         val bytes = if (deep) {
             val fixed = DexHeaderRepair.repair(data)
             if (fixed == null) {
-                synchronized(lock) { invalidDex++ }
+                synchronized(lock) {
+                    invalidDex++
+                    if (firstInvalid.isBlank()) firstInvalid = "header repair failed at $address (${data.size} bytes)"
+                }
                 return
             }
             fixed
@@ -488,6 +643,9 @@ class DexDumpCollector(
                 parseDex(bytes)
             } catch (t: Throwable) {
                 invalidDex++
+                if (firstInvalid.isBlank()) {
+                    firstInvalid = "parse failed at $address: ${t.message ?: t.javaClass.simpleName}".take(220)
+                }
                 return
             }
             try {
@@ -527,6 +685,7 @@ class DexDumpCollector(
             stats["savedBytes"] = savedBytes
             stats["shellDexes"] = files.count { it.shell }
             stats["stubMethods"] = files.sumOf { it.stubMethods }
+            if (firstInvalid.isNotBlank()) stats["firstInvalid"] = firstInvalid
         }
         val err = error
         return DumpResult(
@@ -759,9 +918,12 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
 
         fun statsLine(stats: Map<String, Any?>): String {
             val keys = listOf(
-                "ranges", "scannedBytes", "found", "deepCandidates", "deepInvalid", "corruptMagicHits",
-                "sent", "pathSent", "saved", "repaired", "shellDexes", "stubMethods", "duplicates",
-                "invalidDex", "truncated", "errors", "timedOut",
+                "ranges", "scannedBytes", "skippedRanges", "skippedLargeRanges",
+                "found", "deepCandidates", "deepInvalid", "repairAttempts", "corruptMagicHits",
+                "javaReady", "classLoaders", "pathsFound", "pathFiles", "pathSent", "mappedDexPaths",
+                "appDataDexFiles", "rejectVersion", "rejectHeader", "rejectTable", "rejectRange",
+                "sent", "sentBytes", "saved", "repaired", "shellDexes", "stubMethods", "duplicates",
+                "invalid", "invalidDex", "truncated", "errors", "timedOut", "firstInvalid",
             )
             return keys.filter { stats.containsKey(it) }.joinToString(" ") { k ->
                 val v = stats[k]

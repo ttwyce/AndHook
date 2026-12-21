@@ -50,8 +50,24 @@ class DexDumpTest {
         assertTrue(js.contains("\"job-1\""))
         assertTrue(js.contains("MAX_DEX = ${DexDumpScript.MAX_DEX_BYTES}"))
         assertTrue(js.contains("TOTAL_BUDGET = ${DexDumpScript.SCAN_BUDGET_MS}"))
-        assertTrue(js.contains("deep: true"))
+        assertTrue(js.contains("deep: deep"))
         assertFalse(js.contains("prelude"))
+    }
+
+    @Test fun bangcleScriptAddsClassLoaderAppDataAndRepairDiagnostics() {
+        val js = DexDumpScript.build("job-b", PackerProfiles.BANGCLE, "com.greenpoint.android.mc10086.activity")
+        assertTrue(js.contains("var PKG = \"com.greenpoint.android.mc10086.activity\""))
+        assertTrue(js.contains("Java.enumerateLoadedClasses"))
+        assertTrue(js.contains("dalvik.system.InMemoryDexClassLoader"))
+        assertTrue(js.contains("collectAppDataDexPaths"))
+        assertTrue(js.contains("appDataDexFiles"))
+        assertTrue(js.contains("mappedDexPaths"))
+        assertTrue(js.contains("retryWithRepair"))
+        assertTrue(js.contains("repairAttempts"))
+        assertTrue(js.contains("rejectHeader"))
+        assertTrue(js.contains("javaReady"))
+        assertTrue(js.contains("sendCandidate(hitPtr, realSize, true, 'repair')"))
+        assertTrue(js.contains("deep = true"))
     }
 
     @Test fun collectorDeduplicatesValidatesAndWritesTempFiles() {
@@ -89,6 +105,7 @@ class DexDumpTest {
         assertEquals(2, r.stats["invalidDex"])
         assertEquals(10, r.stats["ranges"])
         assertEquals(4, r.stats["found"])
+        assertTrue((r.stats["firstInvalid"] as String).contains("parse failed"))
     }
 
     @Test fun collectorFailsOnScriptErrorOrTimeout() {
