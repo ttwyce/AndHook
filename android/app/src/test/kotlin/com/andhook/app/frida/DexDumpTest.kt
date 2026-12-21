@@ -4,6 +4,7 @@ import com.andhook.app.core.CoreException
 import com.andhook.app.core.frida.DexDumpCollector
 import com.andhook.app.core.frida.DexDumpScript
 import com.andhook.app.core.frida.DexDumpStore
+import com.andhook.app.core.frida.DexHeaderRepair
 import com.andhook.app.core.hook.DexParser
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -37,11 +38,16 @@ class DexDumpTest {
         assertTrue(js.contains("Memory.scanSync"))
         assertTrue(js.contains("64 65 78 0a 30 ?? ?? 00"))
         assertTrue(js.contains("0x12345678"))
+        assertTrue(js.contains("70 00 00 00 78 56 34 12"))
+        assertTrue(js.contains("70 00 00 00 12 34 56 78"))
+        assertTrue(js.contains("Java.perform"))
+        assertTrue(js.contains("BaseDexClassLoader"))
         assertTrue(js.contains("ah_dex_dump_done"))
         assertTrue(js.contains("ah_dex_dump_error"))
         assertTrue(js.contains("\"job-1\""))
         assertTrue(js.contains("MAX_DEX = ${DexDumpScript.MAX_DEX_BYTES}"))
-        assertFalse(js.contains("Java.perform"))
+        assertTrue(js.contains("TOTAL_BUDGET = ${DexDumpScript.SCAN_BUDGET_MS}"))
+        assertTrue(js.contains("deep: true"))
         assertFalse(js.contains("prelude"))
     }
 
@@ -98,6 +104,62 @@ class DexDumpTest {
         val r2 = c2.finish()
         assertFalse(r2.ok)
         assertEquals("timeout", r2.error)
+    }
+
+    @Test fun headerRepairRestoresWipedMagicAndChecksum() {
+        val original = buildDex()
+        val damaged = original.copyOf()
+        // Wipe magic/version, header_size, endian tag, string_ids_off, file_size and checksum/signature.
+        for (i in 0 until 8) damaged[i] = 0
+        for (i in 8 until 12) damaged[i] = 0
+        for (i in 12 until 32) damaged[i] = 0
+        val buf = java.nio.ByteBuffer.wrap(damaged).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(0x20, 0)
+        buf.putInt(0x24, 0)
+        buf.putInt(0x28, 0)
+
+        val repaired = DexHeaderRepair.repair(damaged)
+        assertNotNull(repaired)
+        val bytes = repaired!!
+        assertEquals(original.size, bytes.size)
+        assertEquals("dex\n035\u0000", String(bytes, 0, 8, Charsets.US_ASCII))
+        val parsed = DexParser.parse(bytes)
+        assertEquals(2, parsed.classes.size)
+        assertEquals(4, parsed.methodCount)
+
+        // Checksum must match Adler-32 over bytes[12..], signature SHA-1 over bytes[32..].
+        val b2 = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val storedChecksum = b2.getInt(8)
+        val adler = java.util.zip.Adler32().apply { update(bytes, 12, bytes.size - 12) }
+        assertEquals(adler.value.toInt(), storedChecksum)
+        val sha = java.security.MessageDigest.getInstance("SHA-1").digest(bytes.copyOfRange(32, bytes.size))
+        assertTrue(sha.contentEquals(bytes.copyOfRange(12, 32)))
+        // Truncated garbage cannot be repaired.
+        assertEquals(null, DexHeaderRepair.repair(ByteArray(32)))
+    }
+
+    @Test fun collectorRepairsDeepCandidateBeforeSaving() {
+        val dir = tmpDir("collector-deep")
+        val collector = DexDumpCollector(jobId = "jobdeep", pkg = "com.demo.one", pid = 99, tempDir = dir)
+        val damaged = buildDex().copyOf()
+        for (i in 0 until 8) damaged[i] = 0
+        val msg = sendMsg(JSONObject().put("type", "ah_dex_dump").put("jobId", "jobdeep")
+            .put("address", "0x2000").put("size", damaged.size).put("deep", true))
+        collector.onRawMessage(msg, damaged)
+        val bad = ByteArray(200) { 0x41 }
+        collector.onRawMessage(sendMsg(JSONObject().put("type", "ah_dex_dump").put("jobId", "jobdeep")
+            .put("address", "0x3000").put("size", bad.size).put("deep", true)), bad)
+        collector.onRawMessage(doneMsg("jobdeep", JSONObject().put("deepCandidates", 2)), null)
+        assertTrue(collector.awaitDone(1000))
+        val r = collector.finish()
+        assertTrue(r.ok)
+        assertEquals(1, r.files.size)
+        assertEquals(1, r.stats["repaired"])
+        assertEquals(2, r.files[0].classes)
+        assertEquals(4, r.files[0].methods)
+        assertEquals("dex\n035\u0000", String(File(r.files[0].tempPath).readBytes(), 0, 8, Charsets.US_ASCII))
+        // One repaired candidate plus one garbage candidate rejected by repair.
+        assertEquals(1, r.stats["invalidDex"])
     }
 
     @Test fun storeSavesListsParsesExportsAndDeletesBatches() {
@@ -177,6 +239,23 @@ class DexDumpTest {
         } catch (e: CoreException) {
             assertEquals("DEX_DUMP_FAILED", e.code)
         }
+
+        // Partial results received before a timeout/error must still be saved.
+        val partialTmp = tmpDir("partial-run")
+        val dexBytes = buildDex()
+        val partialFile = File(partialTmp, "dex_1.dex").apply { writeBytes(dexBytes) }
+        val partial = DexDumpCollector.DumpResult(
+            "j", "com.demo.one", 1, false, "扫描超时", 12,
+            mapOf("timedOut" to true, "saved" to 1),
+            listOf(DexDumpCollector.DumpFile(partialFile.absolutePath, dexBytes.size.toLong(),
+                DexDumpCollector.md5Hex(dexBytes), 2, 4, "0x1000")),
+            partialTmp.absolutePath,
+        )
+        val partialSaved = store.saveDump("com.demo.one", partial)
+        assertEquals(1, partialSaved["saved"])
+        assertTrue((partialSaved["message"] as String).contains("部分"))
+        assertTrue((partialSaved["warning"] as String).contains("扫描超时"))
+        assertFalse(partialTmp.exists())
     }
 
     /** Tiny structurally valid DEX (same layout as DexParserTest) for store parse round-trip. */

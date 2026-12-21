@@ -150,14 +150,14 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
-                    '加壳应用的真正代码会在运行时解密到内存。开始后会先确保目标已注入（未注入时自动注入），再扫描可读内存中的标准 DEX（035–041），校验去重后保存到 AndHook 私有目录。目标需处于运行状态。',
+                    '加壳应用的真正代码会在运行时解密到内存。开始后会先确保目标已注入（未注入时自动注入）：先收集 ClassLoader 中仍存在的 DEX 文件，再扫描可读内存中的 DEX（035–041）；被壳抹掉或改坏文件头时会自动尝试修复（深度搜索）。目标需处于运行状态。',
                     style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant, height: 1.5),
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '· 单次最多 40 个 DEX / 96 MB，单个最大 32 MB\n'
-                    '· 仅支持内存中的标准 DEX，不保证覆盖所有加固壳的抽取/反调试\n'
-                    '· 请仅用于自己拥有或已获授权的应用',
+                    '· 加固应用（如梆梆企业版）请先把目标应用各页面点一遍，让业务类加载后再脱壳；首次只出壳 DEX 可返回目标多点几次再重试\n'
+                    '· 单次最多 50 个 DEX / 128 MB，单个最大 64 MB；扫描约 40 秒，超时会返回已找到的部分结果\n'
+                    '· 仅用于自己拥有或已获授权的应用；仍失败可查看软件内日志了解详细统计',
                     style: TextStyle(fontSize: 11, color: scheme.outline, height: 1.5),
                   ),
                   const SizedBox(height: 10),
@@ -171,8 +171,7 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
                 ],
               ),
             ),
-            if (_lastSummary != null && _lastSummary!['saved'] is num && (_lastSummary!['saved'] as num) > 0)
-              _summaryCard(context, _lastSummary!),
+            if (_lastSummary != null) _summaryCard(context, _lastSummary!),
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
               child: Text('脱壳结果（保留最近 8 次）', style: TextStyle(fontSize: 12, color: scheme.outline, fontWeight: FontWeight.w600)),
@@ -201,18 +200,45 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
     final saved = (r['saved'] as num?)?.toInt() ?? 0;
     final duplicates = (stats['duplicates'] as num?)?.toInt() ?? 0;
     final invalid = (stats['invalidDex'] as num?)?.toInt() ?? 0;
+    final headerInvalid = (stats['invalid'] as num?)?.toInt() ?? 0;
     final truncated = (stats['truncated'] as num?)?.toInt() ?? 0;
+    final errors = (stats['errors'] as num?)?.toInt() ?? 0;
     final scanned = (stats['scannedBytes'] as num?)?.toInt() ?? 0;
+    final ranges = (stats['ranges'] as num?)?.toInt() ?? 0;
+    final found = (stats['found'] as num?)?.toInt() ?? 0;
+    final deepCandidates = (stats['deepCandidates'] as num?)?.toInt() ?? 0;
+    final repaired = (stats['repaired'] as num?)?.toInt() ?? 0;
+    final pathSent = (stats['pathSent'] as num?)?.toInt() ?? 0;
+    final timedOut = stats['timedOut'] == true;
     final durationMs = (r['durationMs'] as num?)?.toInt() ?? 0;
     return SectionCard(
       title: '本次结果',
-      child: Wrap(spacing: 6, runSpacing: 6, children: [
-        Pill(label: '保存 $saved', color: Colors.green, icon: Icons.check_circle_outline),
-        Pill(label: '扫描 ${formatBytes(scanned)}', color: scheme.primary, icon: Icons.memory),
-        Pill(label: '耗时 ${(durationMs / 1000).toStringAsFixed(1)}s', color: scheme.tertiary, icon: Icons.timer_outlined),
-        if (duplicates > 0) Pill(label: '重复跳过 $duplicates', color: scheme.outline),
-        if (invalid > 0) Pill(label: '无效 $invalid', color: Colors.orange),
-        if (truncated > 0) Pill(label: '超限跳过 $truncated', color: Colors.orange, icon: Icons.warning_amber),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Wrap(spacing: 6, runSpacing: 6, children: [
+          Pill(label: '保存 $saved', color: saved > 0 ? Colors.green : Colors.orange, icon: saved > 0 ? Icons.check_circle_outline : Icons.info_outline),
+          Pill(label: '扫描 ${formatBytes(scanned)}', color: scheme.primary, icon: Icons.memory),
+          if (ranges > 0) Pill(label: '内存区间 $ranges', color: scheme.outline),
+          Pill(label: '耗时 ${(durationMs / 1000).toStringAsFixed(1)}s', color: scheme.tertiary, icon: Icons.timer_outlined),
+          if (found > 0) Pill(label: 'DEX 头命中 $found', color: scheme.primary),
+          if (deepCandidates > 0) Pill(label: '深度候选 $deepCandidates', color: scheme.primary),
+          if (repaired > 0) Pill(label: '修复文件头 $repaired', color: Colors.green),
+          if (pathSent > 0) Pill(label: '类加载器文件 $pathSent', color: Colors.green),
+          if (timedOut) Pill(label: '扫描超时（部分内存）', color: Colors.orange, icon: Icons.warning_amber),
+          if (duplicates > 0) Pill(label: '重复跳过 $duplicates', color: scheme.outline),
+          if (headerInvalid > 0) Pill(label: '头部无效 $headerInvalid', color: scheme.outline),
+          if (invalid > 0) Pill(label: 'DEX 无效 $invalid', color: Colors.orange),
+          if (truncated > 0) Pill(label: '超限跳过 $truncated', color: Colors.orange, icon: Icons.warning_amber),
+          if (errors > 0) Pill(label: '读取错误 $errors', color: Colors.orange),
+        ]),
+        if (saved == 0) ...[
+          const SizedBox(height: 8),
+          Text(
+            timedOut
+                ? '扫描超时，只覆盖了部分内存。建议把目标应用各页面点一遍后重试，或直接查看软件内日志里的详细统计。'
+                : '没有提取到 DEX。加固应用（如梆梆企业版）请先把目标应用各页面点一遍让业务类加载，再返回重试；仍失败可查看软件内日志。',
+            style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant, height: 1.5),
+          ),
+        ],
       ]),
     );
   }

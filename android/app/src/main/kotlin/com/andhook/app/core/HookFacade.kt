@@ -1039,11 +1039,28 @@ class HookFacade(private val context: Context) {
         val pkg = a.str("pkg").trim()
         requirePkg(pkg)
         engineLog.info("dex dump requested: $pkg")
-        val timeout = if (a.has("timeoutMs")) a.optLong("timeoutMs", 45_000L) else 45_000L
-        val res = runtime.dumpDexMemory(pkg, timeout)
-        val saved = dexDumpStore.saveDump(pkg, res)
+        val timeout = if (a.has("timeoutMs")) a.optLong("timeoutMs", 50_000L) else 50_000L
+        val res = try {
+            runtime.dumpDexMemory(pkg, timeout)
+        } catch (t: Throwable) {
+            engineLog.error("dex dump failed before scan: $pkg error=${(t.message ?: t.javaClass.simpleName).take(300)}", pkg)
+            throw t
+        }
+        val statsLine = com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)
+        engineLog.info(
+            "dex dump scan: $pkg ok=${res.ok} durationMs=${res.durationMs} files=${res.files.size} stats={$statsLine}" +
+                (if (res.error.isNotBlank()) " error=${res.error.take(300)}" else ""),
+            pkg,
+        )
+        val saved = try {
+            dexDumpStore.saveDump(pkg, res)
+        } catch (t: Throwable) {
+            val hint = (t as? CoreException)?.hint ?: ""
+            engineLog.warn("dex dump failed: $pkg error=${(t.message ?: t.javaClass.simpleName).take(300)} hint=${hint.take(400)}", pkg)
+            throw t
+        }
         val count = saved["saved"] as? Int ?: 0
-        engineLog.info("dex dump finished: $pkg saved=$count")
+        engineLog.info("dex dump finished: $pkg saved=$count stats={${com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)}}", pkg)
         return saved
     }
 

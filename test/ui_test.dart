@@ -19,9 +19,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _FakeBridge implements CoreBridge {
-  _FakeBridge({this.reverseApps = false, this.backGuard = true});
+  _FakeBridge({this.reverseApps = false, this.backGuard = true, this.dexDumpEmpty = false});
   final bool reverseApps;
   final bool backGuard;
+  final bool dexDumpEmpty;
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final calls = <String>[];
   final lastArgs = <String, Map<String, dynamic>?>{};
@@ -169,12 +170,26 @@ class _FakeBridge implements CoreBridge {
           ],
         };
       case 'dexDumpRun':
+        if (dexDumpEmpty) {
+          return {
+            'ok': true,
+            'saved': 0,
+            'batch': null,
+            'durationMs': 41000,
+            'stats': {
+              'ranges': 88, 'scannedBytes': 536870912, 'found': 2, 'deepCandidates': 6,
+              'deepInvalid': 4, 'saved': 0, 'repaired': 0, 'duplicates': 0, 'invalidDex': 2,
+              'truncated': 1, 'errors': 0, 'timedOut': true,
+            },
+            'message': '扫描超时（仅扫描了部分内存），未在内存中找到可导出的 DEX',
+          };
+        }
         return {
           'ok': true,
           'saved': 1,
           'batch': {'id': 'b123abc'},
           'durationMs': 1200,
-          'stats': {'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576},
+          'stats': {'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576, 'found': 3, 'deepCandidates': 1, 'repaired': 1, 'pathSent': 1},
           'message': '已提取 1 个 DEX',
         };
       case 'dexDumpParse':
@@ -568,6 +583,28 @@ void main() {
     await tester.tap(find.text('确定'));
     await tester.pumpAndSettle();
     expect(bridge.calls.where((c) => c == 'dexDumpDelete').length, 1);
+  });
+
+  testWidgets('DexDumpPage shows zero-result summary with deep-search diagnostics', (tester) async {
+    final bridge = _FakeBridge(dexDumpEmpty: true);
+    await tester.binding.setSurfaceSize(const Size(430, 1200));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const DexDumpPage(pkg: 'com.demo.one'),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开始脱壳'));
+    await tester.pumpAndSettle();
+    expect(find.text('本次结果'), findsOneWidget);
+    expect(find.text('保存 0'), findsOneWidget);
+    expect(find.text('扫描超时（部分内存）'), findsOneWidget);
+    expect(find.text('深度候选 6'), findsOneWidget);
+    expect(find.text('DEX 头命中 2'), findsOneWidget);
+    expect(find.textContaining('先把目标应用各页面点一遍'), findsOneWidget);
   });
 
   testWidgets('DexBrowserPage dump mode loads and filters dumped DEX classes', (tester) async {

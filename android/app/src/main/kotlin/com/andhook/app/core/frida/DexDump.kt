@@ -12,12 +12,15 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-/** Frida JS source used for one-shot in-memory DEX scanning. */
+/** Frida JS source used for one-shot in-memory DEX scanning (with deep header repair + classloader paths). */
 object DexDumpScript {
-    const val MAX_DEX_BYTES = 32 * 1024 * 1024
-    const val MAX_TOTAL_BYTES = 96 * 1024 * 1024
-    const val MAX_FILES = 40
-    const val MAX_RANGE_BYTES = 512L * 1024 * 1024
+    const val MAX_DEX_BYTES = 64 * 1024 * 1024
+    const val MAX_TOTAL_BYTES = 128 * 1024 * 1024
+    const val MAX_FILES = 50
+    const val MAX_RANGE_BYTES = 2048L * 1024 * 1024
+    const val SCAN_BUDGET_MS = 40_000L
+    const val STANDARD_BUDGET_MS = 22_000L
+    const val CHUNK_BYTES = 16 * 1024 * 1024
 
     fun build(jobId: String): String {
         val id = JSONObject.quote(jobId)
@@ -28,25 +31,51 @@ object DexDumpScript {
   var MAX_TOTAL = $MAX_TOTAL_BYTES;
   var MAX_FILES = $MAX_FILES;
   var MAX_RANGE = $MAX_RANGE_BYTES;
+  var TOTAL_BUDGET = $SCAN_BUDGET_MS;
+  var STANDARD_BUDGET = $STANDARD_BUDGET_MS;
+  var CHUNK = $CHUNK_BYTES;
+  var startedAt = Date.now();
+  var totalDeadline = startedAt + TOTAL_BUDGET;
+  var standardDeadline = startedAt + STANDARD_BUDGET;
   var stats = {
     ranges: 0, scannedBytes: 0, skippedRanges: 0, skippedLargeRanges: 0,
-    found: 0, sent: 0, sentBytes: 0, truncated: 0, invalid: 0, errors: 0
+    found: 0, deepCandidates: 0, deepInvalid: 0,
+    sent: 0, sentBytes: 0, pathSent: 0, truncated: 0, invalid: 0, errors: 0, timedOut: false
   };
   var seen = {};
+  var seenDeep = {};
+  var seenPaths = {};
   var sentFiles = 0;
   var sentBytes = 0;
+
   function badTable(off, count, entry, fileSize) {
     if (count === 0) return false;
     return off < 0x70 || off + count * entry > fileSize;
   }
+
   function isSkippedFile(path) {
     if (!path) return false;
-    var p = String(path).toLowerCase();
-    return /\.(so|art|oat|vdex|odex|apk|jar|zip|ttf|otf|png|jpe?g|webp|mp4|mp3|db|sqlite)$/.test(p);
+    var p = String(path).toLowerCase().replace(/\s+\(deleted\)$/, '');
+    if (p.indexOf('/system/') === 0 || p.indexOf('/apex/') === 0 || p.indexOf('/vendor/') === 0 ||
+        p.indexOf('/product/') === 0 || p.indexOf('/data/dalvik-cache/') === 0 || p.indexOf('/data/misc/') === 0) {
+      return true;
+    }
+    return /\.(so|art|oat|apk|jar|zip|ttf|otf|png|jpe?g|webp|mp4|mp3|db|sqlite)$/.test(p);
   }
+
+  function rangePriority(r) {
+    var path = r.file && r.file.path ? String(r.file.path) : '';
+    var score = 0;
+    if (!path) score += 100;
+    else if (/^\/memfd:/.test(path) || path.indexOf('/dev/ashmem') === 0 || path.indexOf('anon:') >= 0) score += 90;
+    else if (path.indexOf('/data/data/') === 0 || path.indexOf('/data/user/') === 0 || path.indexOf('/data/app/') === 0) score += 50;
+    if (r.protection === 'rw-') score += 5;
+    return score;
+  }
+
   function checkHit(hitPtr, rangeEnd) {
     try {
-      if (hitPtr.add(112).compare(rangeEnd) > 0) { stats.invalid++; return; }
+      if (hitPtr.add(0x70).compare(rangeEnd) > 0) { stats.invalid++; return; }
       var b4 = hitPtr.add(4).readU8(), b5 = hitPtr.add(5).readU8(), b6 = hitPtr.add(6).readU8();
       if (b4 < 0x30 || b4 > 0x39 || b5 < 0x30 || b5 > 0x39 || b6 < 0x30 || b6 > 0x39) { stats.invalid++; return; }
       var ver = (b4 - 0x30) * 100 + (b5 - 0x30) * 10 + (b6 - 0x30);
@@ -74,7 +103,7 @@ object DexDumpScript {
       if (sentFiles >= MAX_FILES || sentBytes + fileSize > MAX_TOTAL) { stats.truncated++; return; }
       var bytes = Memory.readByteArray(hitPtr, fileSize);
       if (!bytes) { stats.errors++; return; }
-      send({ type: 'ah_dex_dump', jobId: jobId, address: hitPtr.toString(), size: fileSize }, bytes);
+      send({ type: 'ah_dex_dump', jobId: jobId, address: hitPtr.toString(), size: fileSize, deep: false, source: 'memory' }, bytes);
       sentFiles++;
       sentBytes += fileSize;
       stats.sent = sentFiles;
@@ -83,34 +112,219 @@ object DexDumpScript {
       stats.errors++;
     }
   }
-  function scanRange(range) {
-    var size = range.size;
-    if (size < 0x70) return;
-    var file = range.file;
-    if (file && file.path && isSkippedFile(file.path)) { stats.skippedRanges++; return; }
-    if (size > MAX_RANGE) { stats.skippedLargeRanges++; stats.skippedRanges++; return; }
-    stats.ranges++;
-    stats.scannedBytes += size;
-    var hits;
+
+  function checkDeepHit(basePtr, rangeEnd) {
     try {
-      hits = Memory.scanSync(range.base, size, '64 65 78 0a 30 ?? ?? 00');
+      if (basePtr.add(0x70).compare(rangeEnd) > 0) { stats.deepInvalid++; return; }
+      var endian = basePtr.add(0x28).readU32();
+      if (endian !== 0x12345678 && endian !== 0x78563412) { stats.deepInvalid++; return; }
+      var strSize = basePtr.add(0x38).readU32();
+      var typeSize = basePtr.add(0x40).readU32();
+      var classSize = basePtr.add(0x60).readU32();
+      if (strSize <= 0 || strSize > 5000000 || typeSize <= 0 || typeSize > 1000000 ||
+          classSize <= 0 || classSize > 1000000) { stats.deepInvalid++; return; }
+      var realSize = 0;
+      try {
+        var mapOff = basePtr.add(0x34).readU32();
+        if (mapOff >= 0x70 && mapOff < MAX_DEX) {
+          var mapPtr = basePtr.add(mapOff);
+          if (mapPtr.add(4).compare(rangeEnd) <= 0) {
+            var mapSize = mapPtr.readU32();
+            if (mapSize >= 2 && mapSize <= 2000) {
+              var endOff = mapOff + 4 + mapSize * 12;
+              if (endOff >= 0x70 && endOff <= MAX_DEX && basePtr.add(endOff).compare(rangeEnd) <= 0) realSize = endOff;
+            }
+          }
+        }
+      } catch (eMap) {}
+      if (realSize === 0) {
+        var fileSize = basePtr.add(0x20).readU32();
+        if (fileSize >= 0x70 && fileSize <= MAX_DEX && basePtr.add(fileSize).compare(rangeEnd) <= 0) realSize = fileSize;
+      }
+      if (realSize === 0) { stats.deepInvalid++; return; }
+      if (realSize > MAX_DEX) { stats.truncated++; return; }
+      var key = basePtr.toString() + ':' + realSize;
+      if (seenDeep[key] || seen[key]) return;
+      seenDeep[key] = true;
+      stats.deepCandidates++;
+      if (sentFiles >= MAX_FILES || sentBytes + realSize > MAX_TOTAL) { stats.truncated++; return; }
+      var bytes = Memory.readByteArray(basePtr, realSize);
+      if (!bytes) { stats.errors++; return; }
+      send({ type: 'ah_dex_dump', jobId: jobId, address: basePtr.toString(), size: realSize, deep: true, source: 'memory' }, bytes);
+      sentFiles++;
+      sentBytes += realSize;
+      stats.sent = sentFiles;
+      stats.sentBytes = sentBytes;
     } catch (e) {
       stats.errors++;
-      return;
-    }
-    var end = range.base.add(size);
-    for (var i = 0; i < hits.length; i++) {
-      stats.found++;
-      checkHit(hits[i].address, end);
     }
   }
+
+  function scanRange(range, pattern, pass, handler) {
+    var base = range.base;
+    var size = range.size;
+    var rangeEnd = base.add(size);
+    var offset = 0;
+    var limitAt = pass === 'std' ? standardDeadline : totalDeadline;
+    while (offset < size) {
+      if (Date.now() >= limitAt) { stats.timedOut = true; return false; }
+      var len = Math.min(CHUNK + 32, size - offset);
+      var hits;
+      try {
+        hits = Memory.scanSync(base.add(offset), len, pattern);
+      } catch (e) {
+        stats.errors++;
+        return true;
+      }
+      stats.scannedBytes += len;
+      for (var i = 0; i < hits.length; i++) handler(hits[i].address, rangeEnd);
+      offset += CHUNK;
+    }
+    return true;
+  }
+
+  function collectDexFilePaths() {
+    var paths = {};
+    try {
+      Java.perform(function () {
+        var Base = null;
+        try { Base = Java.use('dalvik.system.BaseDexClassLoader'); } catch (eBase) {}
+        var names = ['dalvik.system.BaseDexClassLoader', 'dalvik.system.PathClassLoader',
+          'dalvik.system.DexClassLoader', 'dalvik.system.DelegateLastClassLoader'];
+        function add(loader) {
+          try {
+            var target = loader;
+            if (Base) { try { target = Java.cast(loader, Base); } catch (eCast) {} }
+            var pathList = target.pathList.value;
+            if (!pathList) return;
+            var elems = pathList.dexElements.value;
+            if (!elems) return;
+            for (var i = 0; i < elems.length; i++) {
+              try {
+                var el = elems[i];
+                var df = el.dexFile.value;
+                if (!df) continue;
+                var p = null;
+                try { p = df.getPath(); } catch (e1) {}
+                if (!p) { try { p = df.getName(); } catch (e2) {} }
+                if (p) paths[String(p)] = true;
+              } catch (e3) {}
+            }
+          } catch (e4) {}
+        }
+        for (var n = 0; n < names.length; n++) {
+          try {
+            Java.choose(names[n], {
+              onMatch: function (inst) { add(inst); },
+              onComplete: function () {}
+            });
+          } catch (e5) {}
+        }
+      });
+    } catch (e6) {}
+    return paths;
+  }
+
+  function tryPathFile(path) {
+    if (!path || seenPaths[path]) return;
+    seenPaths[path] = true;
+    var lower = String(path).toLowerCase();
+    if (/\.(apk|jar|zip|apex|so|oat|art|vdex|odex)$/.test(lower)) return;
+    var f = null;
+    try {
+      f = new File(path, 'rb');
+      f.seek(0, File.SEEK_END);
+      var total = f.tell();
+      if (total < 0x70) return;
+      if (total > MAX_DEX) { stats.truncated++; return; }
+      f.seek(0, File.SEEK_SET);
+      var chunks = [];
+      var remaining = total;
+      while (remaining > 0) {
+        var want = Math.min(1024 * 1024, remaining);
+        var chunk = f.readBytes(want);
+        if (!chunk || chunk.byteLength === 0) break;
+        chunks.push(chunk);
+        remaining -= chunk.byteLength;
+      }
+      if (remaining > 0) return;
+      var out = new Uint8Array(total);
+      var offset = 0;
+      for (var i = 0; i < chunks.length; i++) {
+        out.set(new Uint8Array(chunks[i]), offset);
+        offset += chunks[i].byteLength;
+      }
+      if (out[0] !== 0x64 || out[1] !== 0x65 || out[2] !== 0x78 || out[3] !== 0x0a) return;
+      if (sentFiles >= MAX_FILES || sentBytes + total > MAX_TOTAL) { stats.truncated++; return; }
+      send({ type: 'ah_dex_dump', jobId: jobId, address: path, size: total, deep: false, source: 'path' }, out.buffer);
+      sentFiles++;
+      sentBytes += total;
+      stats.sent = sentFiles;
+      stats.sentBytes = sentBytes;
+      stats.pathSent++;
+    } catch (e) {
+      stats.errors++;
+    } finally {
+      if (f) { try { f.close(); } catch (eClose) {} }
+    }
+  }
+
   try {
-    var ranges = [];
-    try { ranges = ranges.concat(Process.enumerateRanges({ protection: 'r--', coalesce: false })); }
-    catch (e) { try { ranges = ranges.concat(Process.enumerateRanges('r--')); } catch (_) {} }
-    try { ranges = ranges.concat(Process.enumerateRanges({ protection: 'rw-', coalesce: false })); }
-    catch (e) { try { ranges = ranges.concat(Process.enumerateRanges('rw-')); } catch (_) {} }
-    for (var r = 0; r < ranges.length; r++) scanRange(ranges[r]);
+    // 1) Decrypted DEX files that are still on disk (DexClassLoader paths)
+    try {
+      var paths = collectDexFilePaths();
+      for (var p in paths) {
+        if (Date.now() >= totalDeadline) { stats.timedOut = true; break; }
+        tryPathFile(p);
+      }
+    } catch (ePaths) { stats.errors++; }
+
+    // 2) Enumerate readable memory ranges; prioritize anonymous / memfd / app-data mappings.
+    var targets = [];
+    var seenRange = {};
+    function addRanges(spec) {
+      var rs = [];
+      try { rs = Process.enumerateRanges({ protection: spec, coalesce: false }); }
+      catch (e) { try { rs = Process.enumerateRanges(spec); } catch (e2) { rs = []; } }
+      for (var i = 0; i < rs.length; i++) {
+        var r = rs[i];
+        var key = r.base.toString() + ':' + r.size;
+        if (seenRange[key]) continue;
+        seenRange[key] = true;
+        if (r.size < 0x70) continue;
+        var file = r.file;
+        if (file && file.path && isSkippedFile(file.path)) { stats.skippedRanges++; continue; }
+        if (r.size > MAX_RANGE) { stats.skippedLargeRanges++; stats.skippedRanges++; continue; }
+        targets.push(r);
+      }
+    }
+    addRanges('r--');
+    addRanges('rw-');
+    addRanges('rwx');
+    targets.sort(function (a, b) { return rangePriority(b) - rangePriority(a); });
+    stats.ranges = targets.length;
+
+    // Pass 1: standard DEX magic, limited to STANDARD_BUDGET so deep search still gets time.
+    for (var s = 0; s < targets.length; s++) {
+      if (Date.now() >= standardDeadline) { stats.timedOut = true; break; }
+      if (!scanRange(targets[s], '64 65 78 0a 30 ?? ?? 00', 'std', function (hit, end) {
+        stats.found++;
+        checkHit(hit, end);
+      })) break;
+    }
+
+    // Pass 2: deep search for DEX headers whose magic was wiped or damaged by a packer.
+    var deepPatterns = ['70 00 00 00 78 56 34 12', '70 00 00 00 12 34 56 78'];
+    var deepStopped = false;
+    for (var dp = 0; dp < deepPatterns.length && !deepStopped; dp++) {
+      for (var d = 0; d < targets.length; d++) {
+        if (Date.now() >= totalDeadline) { stats.timedOut = true; deepStopped = true; break; }
+        var okDeep = scanRange(targets[d], deepPatterns[dp], 'deep', function (hit, end) {
+          checkDeepHit(hit.sub(0x24), end);
+        });
+        if (!okDeep) { deepStopped = true; break; }
+      }
+    }
   } catch (e) {
     stats.errors++;
     try { send({ type: 'ah_dex_dump_error', jobId: jobId, error: String(e) + (e && e.stack ? '\n' + e.stack : '') }); } catch (_) {}
@@ -165,6 +379,7 @@ class DexDumpCollector(
     private var savedBytes = 0L
     private var duplicates = 0
     private var invalidDex = 0
+    private var repaired = 0
     private var writeErrors = 0
     private var jsStats: JSONObject = JSONObject()
     private val startedAt = System.currentTimeMillis()
@@ -215,18 +430,32 @@ class DexDumpCollector(
             return
         }
         val address = payload.optString("address", "")
-        val md5 = md5Hex(data)
+        val deep = payload.optBoolean("deep", false)
+        // Deep candidates may have their magic / header fields wiped by a packer;
+        // repair before validating with DexParser.
+        val bytes = if (deep) {
+            val fixed = DexHeaderRepair.repair(data)
+            if (fixed == null) {
+                synchronized(lock) { invalidDex++ }
+                return
+            }
+            fixed
+        } else {
+            data
+        }
+        val wasRepaired = deep && !bytes.contentEquals(data)
+        val md5 = md5Hex(bytes)
         synchronized(lock) {
             if (md5 in hashes) {
                 duplicates++
                 return
             }
-            if (files.size >= maxFiles || savedBytes + data.size > maxTotalBytes) {
+            if (files.size >= maxFiles || savedBytes + bytes.size > maxTotalBytes) {
                 duplicates++ // count as not saved; JS already tracks truncation
                 return
             }
             val parsed = try {
-                parseDex(data)
+                parseDex(bytes)
             } catch (t: Throwable) {
                 invalidDex++
                 return
@@ -234,10 +463,11 @@ class DexDumpCollector(
             try {
                 if (!tempDir.exists() && !tempDir.mkdirs()) throw java.io.IOException("无法创建临时目录")
                 val out = File(tempDir, "dex_${files.size + 1}.dex")
-                out.writeBytes(data)
-                files.add(DumpFile(out.absolutePath, data.size.toLong(), md5, parsed.classes.size, parsed.methodCount, address))
+                out.writeBytes(bytes)
+                files.add(DumpFile(out.absolutePath, bytes.size.toLong(), md5, parsed.classes.size, parsed.methodCount, address))
                 hashes.add(md5)
-                savedBytes += data.size
+                savedBytes += bytes.size
+                if (wasRepaired) repaired++
             } catch (t: Throwable) {
                 writeErrors++
             }
@@ -255,6 +485,7 @@ class DexDumpCollector(
             stats["saved"] = files.size
             stats["duplicates"] = duplicates
             stats["invalidDex"] = invalidDex
+            stats["repaired"] = repaired
             stats["writeErrors"] = writeErrors
             stats["savedBytes"] = savedBytes
         }
@@ -302,21 +533,27 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
         validPkg(pkg)
         val tmpDir = File(r.tempDir)
         try {
-            if (!r.ok) {
+            if (!r.ok && r.files.isEmpty()) {
                 throw CoreException(
                     "DEX_DUMP_FAILED",
                     r.error.ifBlank { "脱壳失败" },
-                    "请确认目标应用正在运行且已成功注入；可查看软件内日志了解详情",
+                    "请确认目标应用正在运行且已成功注入；本次统计：${statsLine(r.stats)}" +
+                        "；请先把目标应用各页面点一遍让业务类加载后再试，或查看软件内日志了解详情",
                 )
             }
             if (r.files.isEmpty()) {
+                val timedOut = r.stats["timedOut"] == true
                 return mapOf(
                     "ok" to true,
                     "saved" to 0,
                     "batch" to null,
                     "stats" to r.stats,
                     "durationMs" to r.durationMs,
-                    "message" to "扫描完成，但未在内存中找到可导出的 DEX",
+                    "message" to if (timedOut) {
+                        "扫描超时（仅扫描了部分内存），未在内存中找到可导出的 DEX"
+                    } else {
+                        "扫描完成，但未在内存中找到可导出的 DEX"
+                    },
                 )
             }
             val pkgDir = File(rootDir, pkg)
@@ -366,7 +603,9 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                     "batch" to meta.toMap(),
                     "stats" to r.stats,
                     "durationMs" to r.durationMs,
-                    "message" to "已提取 ${dexArr.length()} 个 DEX",
+                    "message" to "已提取 ${dexArr.length()} 个 DEX" +
+                        if (r.ok) "" else "（扫描未完整结束，已保存已找到的部分：${r.error.take(80)}）",
+                    "warning" to if (r.ok) "" else r.error.take(300),
                 )
             } catch (t: Throwable) {
                 dir.deleteRecursively()
@@ -471,5 +710,17 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
     companion object {
         const val MAX_BATCHES = 8
         const val MAX_EXPORTS = 5
+
+        fun statsLine(stats: Map<String, Any?>): String {
+            val keys = listOf(
+                "ranges", "scannedBytes", "found", "deepCandidates", "deepInvalid", "sent",
+                "pathSent", "saved", "repaired", "duplicates", "invalidDex", "truncated",
+                "errors", "timedOut",
+            )
+            return keys.filter { stats.containsKey(it) }.joinToString(" ") { k ->
+                val v = stats[k]
+                "$k=${if (v is Double && v == v.toLong().toDouble()) v.toLong() else v}"
+            }.ifBlank { "无" }
+        }
     }
 }

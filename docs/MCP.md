@@ -2,7 +2,7 @@
 
 AndHook embeds a local [Model Context Protocol](https://modelcontextprotocol.io) server inside the Kotlin foreground service. Every UI action talks to the same `HookFacade` as the MCP tools, so anything you can do in the app can be automated from an MCP client.
 
-- **Version:** `0.2.17`
+- **Version:** `0.2.18`
 - **Endpoint:** `http://127.0.0.1:18082/mcp` (default; change port / enable LAN in Settings → MCP)
 - **Transport:** streamable HTTP, JSON-RPC 2.0 over `POST /mcp` (stateless; no SSE stream, no `Mcp-Session-Id` required)
 - **Protocol versions:** `2025-03-26` (preferred), compatible with `2025-06-18` and `2024-11-05` (negotiated from `initialize.params.protocolVersion`)
@@ -25,7 +25,7 @@ In CI/automation, read it from the app's Settings → MCP panel and pass it as `
 | `GET` | `/mcp` | Bearer | `405 Method Not Allowed` — SSE streaming is not supported; use POST. |
 | `DELETE` | `/mcp` | Bearer | `200` stateless session-termination acknowledgement. |
 | `OPTIONS` | `/mcp` | — | `204 No Content` (CORS preflight headers). |
-| `GET` | `/health` | — | `200 {"status":"ok","version":"0.2.17"}` liveness probe. |
+| `GET` | `/health` | — | `200 {"status":"ok","version":"0.2.18"}` liveness probe. |
 
 Every response includes `Connection: close`. Limits and protections:
 

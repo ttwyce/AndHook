@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.18] — 2026-12-21
+
+- **脱壳增强（针对梆梆企业版等加固壳）**:
+  - `DexDumpScript` 重写为多阶段扫描：先用 `Java.perform` + `Java.choose` 枚举 `BaseDexClassLoader` 系（Path/Dex/DelegateLast）的 `pathList.dexElements`，直接读取仍存在的 DEX 文件（跳过 `.apk/.jar/.zip` 等）；再按优先级（匿名/memfd/ashmem/app-data 在前）扫描 `r--`/`rw-`/`rwx` 可读区间，支持 `.vdex`/`.odex` 文件映射，单区间上限提高到 2 GB，按 16 MB 分块扫描。
+  - 新增**深度搜索**：当 DEX 魔数被壳抹掉/破坏时，按 `header_size=0x70` + endian（`0x12345678` / 字节序调换）特征定位候选，依据 `map_list` 推算真实大小并发送 `deep: true` 候选；新增 `DexHeaderRepair` 修复魔数/文件大小/头大小/字节序/各表偏移并重算 SHA-1 与 Adler-32 校验和。
+  - 扫描增加 40 秒预算（标准扫描 22 秒，其余留给深度搜索），超时会优雅收尾并标记 `timedOut`；`DexDumpCollector` 增加 `repaired` 统计；`DexDumpStore.saveDump` 在超时/异常但已收到部分 DEX 时仍保存部分结果并带 `warning`。
+  - 单次上限提升至 50 个 DEX / 128 MB，单个 DEX 最大 64 MB；`RuntimeManager.dumpDexMemory` 默认超时 50 秒，`dexDumpRun` 把完整统计（ranges/scannedBytes/found/deepCandidates/pathSent/repaired/duplicates/invalidDex/truncated/errors/timedOut）写入软件内日志。
+  - `DexDumpPage`：零结果也显示“本次结果”统计卡，展示 DEX 头命中、深度候选、修复文件头、类加载器文件、扫描超时、头部/DEX 无效、错误等数字；补充加固应用操作提示（先把目标各页面点一遍再脱壳）。
+  - 版本升至 `0.2.18`（`pubspec.yaml` 0.2.18+20），MCP 工具数仍为 53。新增 `DexHeaderRepair` 及 2 个 Kotlin 测试（修复抹头 DEX 的魔数/校验和、深度候选修复入库与垃圾候选拒绝）、1 个 Flutter widget 测试（零结果统计展示）；**Kotlin 测试 140 个、Flutter 测试 33 个全部通过**；Node 模拟 Frida 验证标准扫描、深度候选、`.vdex` 映射、类加载器文件采集与超大区间跳过均通过。
+
 ## [0.2.17] — 2026-12-21
 
 ### Added
@@ -204,3 +214,4 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 [0.2.2]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.2
 [0.2.1]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.1
 [0.2.0]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.0
+[0.2.18]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.18

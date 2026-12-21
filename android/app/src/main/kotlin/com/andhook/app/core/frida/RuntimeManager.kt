@@ -771,7 +771,7 @@ class RuntimeManager(
      * receives validated DEX bytes as binary script messages, and returns the
      * deduplicated temp files. The caller persists them via DexDumpStore.
      */
-    fun dumpDexMemory(pkg: String, timeoutMs: Long = 45_000L): DexDumpCollector.DumpResult {
+    fun dumpDexMemory(pkg: String, timeoutMs: Long = 50_000L): DexDumpCollector.DumpResult {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         var rt = runtimes[pkg]
         if (rt == null || rt.sessions.isEmpty()) {
@@ -812,6 +812,7 @@ class RuntimeManager(
         val result = collector.finish()
         engineLog.info(
             "dex dump $pkg pid=${session.pid}: ok=${result.ok} files=${result.files.size} " +
+                "durationMs=${result.durationMs} stats={${DexDumpStore.statsLine(result.stats)}} " +
                 "error=${result.error.take(200)}",
             pkg,
         )
