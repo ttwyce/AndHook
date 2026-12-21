@@ -10,7 +10,7 @@ import '../../core/models/models.dart';
 import '../../core/state/providers.dart';
 import '../../core/widgets/common.dart';
 
-const kAppVersion = '0.2.13';
+const kAppVersion = '0.2.14';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});

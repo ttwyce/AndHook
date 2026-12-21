@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/bridge/core_bridge.dart';
 import '../../core/models/models.dart';
 import '../../core/state/providers.dart';
+import '../../core/script_import.dart';
 import '../../core/widgets/common.dart';
 
 class ScriptsPage extends ConsumerStatefulWidget {
@@ -106,17 +107,20 @@ class _ScriptsPageState extends ConsumerState<ScriptsPage> {
     }
   }
 
-  Future<void> _pickAppThenNew() async {
+  Future<String?> _pickApp([String title = '选择目标应用']) async {
     if (_apps.isEmpty) await _load();
-    if (!mounted) return;
-    final pkg = await showModalBottomSheet<String>(
+    if (!mounted) return null;
+    if (_apps.isEmpty) {
+      showSnack(context, '请先在首页开启某个应用的开关');
+      return null;
+    }
+    return showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
       builder: (ctx) => ListView(
         shrinkWrap: true,
         children: [
-          const ListTile(title: Text('选择目标应用', style: TextStyle(fontWeight: FontWeight.w600))),
-          if (_apps.isEmpty) const ListTile(title: Text('请先在首页开启某个应用的开关')),
+          ListTile(title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600))),
           ..._apps.map((a) => ListTile(
                 leading: CircleAvatar(child: Text((a.label.isNotEmpty ? a.label : a.pkg).substring(0, 1).toUpperCase())),
                 title: Text(a.label.isNotEmpty ? a.label : a.pkg),
@@ -126,8 +130,29 @@ class _ScriptsPageState extends ConsumerState<ScriptsPage> {
         ],
       ),
     );
+  }
+
+  Future<void> _pickAppThenNew() async {
+    final pkg = await _pickApp();
     if (pkg == null || !mounted) return;
     context.push('/app/${Uri.encodeComponent(pkg)}/script');
+  }
+
+  Future<void> _pickAppThenImport() async {
+    final pkg = await _pickApp('选择要导入脚本的应用');
+    if (pkg == null || !mounted) return;
+    final existing = (_scripts[pkg] ?? const <Script>[])
+        .where((e) => !e.generated)
+        .map((e) => e.name)
+        .toList();
+    final count = await showImportScriptSheet(
+      context: context,
+      bridge: ref.read(bridgeProvider),
+      pkg: pkg,
+      existingNames: existing,
+      onImported: () async {},
+    );
+    if (count > 0 && mounted) await _load();
   }
 
   @override
@@ -138,6 +163,7 @@ class _ScriptsPageState extends ConsumerState<ScriptsPage> {
       appBar: AppBar(
         title: Text(s.t('脚本仓库', 'Script repository')),
         actions: [
+          IconButton(icon: const Icon(Icons.file_upload_outlined), tooltip: s.t('导入脚本', 'Import script'), onPressed: _pickAppThenImport),
           IconButton(icon: const Icon(Icons.auto_awesome), tooltip: s.templates, onPressed: _showTemplates),
           IconButton(icon: const Icon(Icons.refresh), tooltip: s.refresh, onPressed: _load),
         ],

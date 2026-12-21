@@ -2,6 +2,13 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.14] — 2026-12-21
+
+### Added
+
+- **Frida script import**: added an **导入** entry in both the app-detail **脚本** tab and the script repository (AppBar import button). The bottom sheet offers **从文件导入** (Android system document picker via the new `andhook/file_picker` MethodChannel; multi-select up to 20 files, `.js`/`.txt`, 1 MB per file limit, UTF-8, skips binary/empty files with per-file errors) and **从剪贴板导入** (reads `Clipboard.kTextPlain` and asks for a file name). Imported scripts are saved through the existing `scriptImport` backend with `enabled=true`, so an injected target hot-reloads them immediately. File names are normalized with the same rules as `ScriptNames.normalize`; duplicate names are auto-renamed (`foo_2.js`) instead of overwriting existing scripts.
+- Bumped app/MCP version strings to `0.2.14` (`pubspec.yaml` 0.2.14+16). Added 3 Flutter tests (23 Flutter tests total); 119 Kotlin tests still pass.
+
 ## [0.2.13] — 2026-12-21
 
 ### Added
@@ -143,6 +150,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.14]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.14
 [0.2.13]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.13
 [0.2.12]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.12
 [0.2.11]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.11

@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.13** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.14** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -12,7 +12,7 @@ Version **v0.2.13** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 | Config-driven Java hooks | ✅ | ✅ (same 12-field config, 11 modes) |
 | Extension switches (crypto / dialogs / env / …) | ✅ | ✅ (catalog-driven, subset implemented in v0.2) |
 | Native hooks | ❌ | ✅ Frida scripts |
-| Frida script management | ❌ (export only) | ✅ multi-script repo, templates, hot reload, logs |
+| Frida script management | ❌ (export only) | ✅ multi-script repo, templates, file/clipboard import, hot reload, logs |
 | Injection source | LSPosed framework | external frida-server (default `127.0.0.1:8848`) / built-in frida-server (`27042`, needs root) |
 | Persistence | framework scope | ✅ per-app JSON config, auto-attach, fuse, boot autostart |
 | **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **49 tools**, `http://127.0.0.1:18082/mcp` |

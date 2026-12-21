@@ -10,6 +10,7 @@ import '../../core/i18n.dart';
 import '../../core/models/models.dart';
 import '../../core/theme.dart';
 import '../../core/state/providers.dart';
+import '../../core/script_import.dart';
 import '../../core/widgets/common.dart';
 import '../records/record_detail.dart';
 
@@ -238,6 +239,20 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
         ],
       ),
     );
+  }
+
+  Future<void> _importScript() async {
+    final count = await showImportScriptSheet(
+      context: context,
+      bridge: ref.read(bridgeProvider),
+      pkg: pkg,
+      existingNames: _scripts.where((e) => !e.generated).map((e) => e.name).toList(),
+      onImported: () async {},
+    );
+    if (count > 0) {
+      ref.read(statusProvider.notifier).refresh();
+      if (mounted) await _loadAll(silent: true);
+    }
   }
 
   Future<void> _newScriptFromTemplate() async {
@@ -554,20 +569,28 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
       Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
         child: Row(children: [
-          FilledButton.icon(
-            icon: const Icon(Icons.add, size: 18),
-            label: Text(s.newScript),
-            onPressed: () => context.push('/app/${Uri.encodeComponent(pkg)}/script'),
+          Expanded(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilledButton.icon(
+                  icon: const Icon(Icons.add, size: 18),
+                  label: Text(s.newScript),
+                  onPressed: () => context.push('/app/${Uri.encodeComponent(pkg)}/script'),
+                ),
+                OutlinedButton.icon(icon: const Icon(Icons.file_upload_outlined, size: 18), label: const Text('导入'), onPressed: _importScript),
+                OutlinedButton.icon(icon: const Icon(Icons.auto_fix_high, size: 18), label: Text(s.templates), onPressed: _newScriptFromTemplate),
+              ],
+            ),
           ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(icon: const Icon(Icons.auto_fix_high, size: 18), label: Text(s.templates), onPressed: _newScriptFromTemplate),
-          const Spacer(),
           IconButton(tooltip: s.refresh, icon: const Icon(Icons.refresh), onPressed: () => _reloadScript()),
         ]),
       ),
       Expanded(
         child: _scripts.isEmpty
-            ? EmptyState(icon: Icons.code_off, title: s.noScripts, subtitle: s.t('新建脚本或从模板导入', 'Create a script or pick a template'))
+            ? EmptyState(icon: Icons.code_off, title: s.noScripts, subtitle: s.t('新建、从模板创建，或从文件 / 剪贴板导入脚本', 'Create, use a template, or import from a file / clipboard'))
             : ListView.builder(
                 padding: const EdgeInsets.only(bottom: 24),
                 itemCount: _scripts.length,
