@@ -105,6 +105,8 @@ class S {
   String get backGuardDesc => t('主界面需在 2 秒内连续按两次返回键才退出；其他主 Tab 按返回先回到首页', 'On the Home tab, press Back twice within 2 seconds to exit; other main tabs return to Home first');
   String get pressBackAgainToExit => t('再按一次返回键退出 AndHook', 'Press Back again to exit AndHook');
   String get autoRelaunch => t('自动拉起目标', 'Auto relaunch target');
+  String get spawnRelaunch => t('重启时抢先注入（spawn）', 'Early inject on relaunch (spawn)');
+  String get spawnRelaunchDesc => t('用 Frida spawn 在应用启动前注入；部分加固/反调试应用会闪退，默认关闭，改为系统启动后自动注入（更稳）', 'Inject via Frida spawn before app start; some hardened apps exit immediately. Default off — cold start then auto-attach is safer.');
   String get prelude => t('注入 prelude（frida-java-bridge）', 'Inject prelude (frida-java-bridge)');
   String get maxRecordsMb => t('每包记录上限 (MB)', 'Max records per package (MB)');
   String get recordStack => t('记录堆栈', 'Record stack traces');

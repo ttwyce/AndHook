@@ -18,6 +18,7 @@ class SettingsDefaultsTest {
         assertFalse(s.autostart)
         assertTrue(s.autoAttach)
         assertFalse(s.autoRelaunch)
+        assertFalse(s.spawnRelaunch)
         assertFalse(s.autoAttachSubprocess)
         assertFalse(s.mcpEnabled)
         assertFalse(s.mcpLan)
@@ -37,6 +38,14 @@ class SettingsDefaultsTest {
         val json = Settings().copy(notifyOnInjectSuccess = false).toJson()
         assertFalse(Settings.fromJson(json).notifyOnInjectSuccess)
         assertTrue(Settings.fromJson(JSONObject()).notifyOnInjectSuccess)
+    }
+
+    @Test
+    fun spawnRelaunchSettingDefaultsOffAndRoundTrips() {
+        assertFalse(Settings().spawnRelaunch)
+        val json = Settings().copy(spawnRelaunch = true).toJson()
+        assertTrue(Settings.fromJson(json).spawnRelaunch)
+        assertFalse(Settings.fromJson(JSONObject().put("autoRelaunch", true)).spawnRelaunch)
     }
 
     @Test

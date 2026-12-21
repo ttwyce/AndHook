@@ -78,6 +78,16 @@ class TargetMatchTest {
     }
 
     @Test
+    fun pruneSkipsSessionsCreatedAfterWatcherSnapshot() {
+        // Session existed before the snapshot and its pid is missing -> prune.
+        assertTrue(RuntimeManager.shouldPruneSession(1000L, 2000L, 42, emptySet()))
+        // Session created while the snapshot was being processed -> keep.
+        assertFalse(RuntimeManager.shouldPruneSession(2500L, 2000L, 42, emptySet()))
+        // Pid is present in the snapshot -> keep.
+        assertFalse(RuntimeManager.shouldPruneSession(1000L, 2000L, 42, setOf(42)))
+    }
+
+    @Test
     fun transientAttachFailuresDoNotTripTheFuse() {
         assertTrue(RuntimeManager.isTransientAttachError("Timeout was reached"))
         assertTrue(RuntimeManager.isTransientAttachError("attach timed out after 5s"))

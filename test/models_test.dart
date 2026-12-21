@@ -12,6 +12,7 @@ void main() {
       expect(s.autostart, isFalse);
       expect(s.autoAttach, isTrue);
       expect(s.autoRelaunch, isFalse);
+      expect(s.spawnRelaunch, isFalse);
       expect(s.autoAttachSubprocess, isFalse);
       expect(s.prelude, isTrue);
       expect(s.notifyOnInjectSuccess, isTrue);
@@ -53,15 +54,18 @@ void main() {
 
     test('copyWith replaces only provided fields', () {
       final s = Settings.defaults();
-      final t = s.copyWith(port: 1234, mcpEnabled: false, notifyOnInjectSuccess: false, backGuard: false);
+      final t = s.copyWith(port: 1234, mcpEnabled: false, notifyOnInjectSuccess: false, backGuard: false, spawnRelaunch: true);
       expect(t.port, 1234);
       expect(t.mcpEnabled, isFalse);
       expect(t.notifyOnInjectSuccess, isFalse);
       expect(t.backGuard, isFalse);
+      expect(t.spawnRelaunch, isTrue);
       expect(t.host, s.host);
       expect(t.mcpPort, s.mcpPort);
       expect(Settings.fromJson(t.toJson()).notifyOnInjectSuccess, isFalse);
       expect(Settings.fromJson(t.toJson()).backGuard, isFalse);
+      expect(Settings.fromJson(t.toJson()).spawnRelaunch, isTrue);
+      expect(Settings.fromJson({}).spawnRelaunch, isFalse);
     });
   });
 

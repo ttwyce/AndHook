@@ -9,6 +9,7 @@ class Settings {
     required this.autostart,
     required this.autoAttach,
     required this.autoRelaunch,
+    required this.spawnRelaunch,
     required this.autoAttachSubprocess,
     required this.prelude,
     required this.notifyOnInjectSuccess,
@@ -35,6 +36,7 @@ class Settings {
   final bool autostart;
   final bool autoAttach;
   final bool autoRelaunch;
+  final bool spawnRelaunch;
   final bool autoAttachSubprocess;
   final bool prelude;
   final bool notifyOnInjectSuccess;
@@ -61,6 +63,7 @@ class Settings {
         autostart: false,
         autoAttach: true,
         autoRelaunch: false,
+        spawnRelaunch: false,
         autoAttachSubprocess: false,
         prelude: true,
         notifyOnInjectSuccess: true,
@@ -81,7 +84,7 @@ class Settings {
 
   static const _known = <String>{
     'injectMode', 'host', 'port', 'embeddedPort', 'autostart', 'autoAttach',
-    'autoRelaunch', 'autoAttachSubprocess', 'prelude', 'notifyOnInjectSuccess', 'backGuard', 'maxRecordsMb',
+    'autoRelaunch', 'spawnRelaunch', 'autoAttachSubprocess', 'prelude', 'notifyOnInjectSuccess', 'backGuard', 'maxRecordsMb',
     'recordStack', 'recordBase64', 'recordHex', 'redact', 'fuseThreshold',
     'mcpEnabled', 'mcpPort', 'mcpLan', 'mcpToken', 'theme', 'locale',
   };
@@ -104,6 +107,7 @@ class Settings {
       autostart: _bool(json['autostart'], d.autostart),
       autoAttach: _bool(json['autoAttach'], d.autoAttach),
       autoRelaunch: _bool(json['autoRelaunch'], d.autoRelaunch),
+      spawnRelaunch: _bool(json['spawnRelaunch'], d.spawnRelaunch),
       autoAttachSubprocess:
           _bool(json['autoAttachSubprocess'], d.autoAttachSubprocess),
       prelude: _bool(json['prelude'], d.prelude),
@@ -134,6 +138,7 @@ class Settings {
         'autostart': autostart,
         'autoAttach': autoAttach,
         'autoRelaunch': autoRelaunch,
+        'spawnRelaunch': spawnRelaunch,
         'autoAttachSubprocess': autoAttachSubprocess,
         'prelude': prelude,
         'notifyOnInjectSuccess': notifyOnInjectSuccess,
@@ -160,6 +165,7 @@ class Settings {
     bool? autostart,
     bool? autoAttach,
     bool? autoRelaunch,
+    bool? spawnRelaunch,
     bool? autoAttachSubprocess,
     bool? prelude,
     bool? notifyOnInjectSuccess,
@@ -185,6 +191,7 @@ class Settings {
         autostart: autostart ?? this.autostart,
         autoAttach: autoAttach ?? this.autoAttach,
         autoRelaunch: autoRelaunch ?? this.autoRelaunch,
+        spawnRelaunch: spawnRelaunch ?? this.spawnRelaunch,
         autoAttachSubprocess: autoAttachSubprocess ?? this.autoAttachSubprocess,
         prelude: prelude ?? this.prelude,
         notifyOnInjectSuccess: notifyOnInjectSuccess ?? this.notifyOnInjectSuccess,

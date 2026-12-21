@@ -48,7 +48,12 @@ class RuntimeManager(
     private val onInjectSuccess: (pkg: String, pid: Int, scriptCount: Int, mode: String) -> Unit = { _, _, _, _ -> },
 ) : FridaEngine.EventListener {
 
-    class SessionState(val pkg: String, val pid: Int, val sessionId: Long) {
+    class SessionState(
+        val pkg: String,
+        val pid: Int,
+        val sessionId: Long,
+        val createdAt: Long = System.currentTimeMillis(),
+    ) {
         val scripts = LinkedHashMap<String, Long>()
     }
 
@@ -597,18 +602,35 @@ class RuntimeManager(
         }
         lastRelaunchAt[pkg] = now
         detach(pkg, "relaunch")
-        val deviceId = runCatching { server.ensureConnected() }.getOrNull()
-        if (deviceId != null) {
-            val pid = try {
-                launchSuspended(pkg, deviceId)
-            } catch (t: Throwable) {
-                engineLog.warn(
-                    "spawn launch unavailable for $pkg: ${t.message ?: t.javaClass.simpleName}; falling back to root launch",
-                    pkg,
-                )
-                0
+        // Frida spawn injects before the app's Application starts. Some hardened
+        // apps treat that as tampering and exit immediately, so safe launch
+        // (cold start through the system launcher, then watcher attach) is the
+        // default. Spawn stays opt-in for users who need very early scripts.
+        val spawnRelaunch = settingsProvider().spawnRelaunch
+        if (spawnRelaunch) {
+            val deviceId = runCatching { server.ensureConnected() }.getOrNull()
+            if (deviceId != null) {
+                val pid = try {
+                    launchSuspended(pkg, deviceId)
+                } catch (t: Throwable) {
+                    engineLog.warn(
+                        "spawn launch unavailable for $pkg: ${t.message ?: t.javaClass.simpleName}; falling back to root launch",
+                        pkg,
+                    )
+                    0
+                }
+                if (pid > 0) {
+                    val result = injectSpawnedAndResume(pkg, deviceId, pid)
+                    Thread.sleep(SPAWN_HEALTH_MS)
+                    val alive = runCatching { listProcesses().any { it.pid == pid } }.getOrDefault(true)
+                    if (alive) return result
+                    engineLog.warn(
+                        "spawned $pkg pid=$pid exited within ${SPAWN_HEALTH_MS}ms (likely spawn/anti-injection incompatibility); falling back to safe launch",
+                        pkg,
+                    )
+                    detach(pkg, "spawn-exited")
+                }
             }
-            if (pid > 0) return injectSpawnedAndResume(pkg, deviceId, pid)
         }
         relaunchInternal(pkg)
         return mapOf("ok" to true, "pkg" to pkg, "spawn" to false)
@@ -1102,6 +1124,16 @@ class RuntimeManager(
 
         /** Repeated taps / queued UI requests within this window collapse into one relaunch. */
         const val RELAUNCH_COALESCE_MS = 1_500L
+
+        /** How long a spawned process must stay alive before we consider spawn usable. */
+        const val SPAWN_HEALTH_MS = 900L
+
+        /**
+         * Watcher ticks snapshot the process list before iterating; sessions created
+         * while that snapshot is being processed must not be pruned as "gone".
+         */
+        fun shouldPruneSession(createdAt: Long, tickStartedAt: Long, pid: Int, alivePids: Set<Int>): Boolean =
+            createdAt < tickStartedAt && pid !in alivePids
 
         fun shouldCoalesceRelaunch(lastAt: Long, now: Long, windowMs: Long = RELAUNCH_COALESCE_MS): Boolean =
             lastAt > 0L && now >= lastAt && now - lastAt < windowMs

@@ -2,6 +2,14 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.20] — 2026-12-21
+
+- **修复「重启应用」导致部分应用闪退（尤其是中国移动等加固/反调试应用）**:
+  - 根因定位：日志显示中国移动被 `relaunch` 的 Frida spawn 路径启动后 `spawned ... injected before resume` 约 85ms 进程即退出，随后进入重启循环（每次 watcher attach 后约 2–2.7 秒退出）；而正常从桌面启动后普通 attach 可稳定运行（14:28 pid 9133 存活约 5 分钟、15:03 pid 27268 存活约 29 分钟并完成 9GB 内存扫描）。`v0.2.16 → v0.2.19` 的脱壳改动未触及 attach/relaunch/watcher；15:03 的 `dex dump requested` 属于旧版 v0.2.18 进程，v0.2.19 启动后并未执行脱壳。崩溃发生在 `relaunch` 的 spawn 注入路径，与是否点击脱壳无关。
+  - `RuntimeManager.relaunch` 改为**默认安全重启**：先 `detach`，通过 root shell `am force-stop` + `monkey` 冷启动，再交给 `TargetWatcher` 自动 attach（普通 attach 路径）；新增设置项 `spawnRelaunch`（设置 → 行为 → 「重启时抢先注入（spawn）」，默认关闭）供确实需要极早期脚本注入的用户手动开启。开启后若 spawn 进程在 900ms 健康检查内退出，会自动记录日志并回退到安全重启，避免再次进入闪退循环。
+  - 修复 `TargetWatcher` 用轮询开始前的旧进程快照误删轮询期间新建会话的问题：`SessionState` 记录 `createdAt`，仅清理早于本次快照且 PID 不存在的会话（`RuntimeManager.shouldPruneSession`），避免刚 spawn/重启的会话被误判 `pid gone` 后重复 attach、重复加载脚本。
+  - 版本升至 `0.2.20`（`pubspec.yaml` 0.2.20+22），MCP 工具数仍为 53；设置模型/诊断导出/Flutter 设置页同步新增 `spawnRelaunch`。新增/更新测试：Kotlin **146 个测试全部通过**，Flutter 34 个测试全部通过，`flutter analyze` 无问题。
+
 ## [0.2.19] — 2026-12-21
 
 - **脱壳分类（DEX packer profiles，梆梆专版首发）**:
@@ -225,3 +233,4 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 [0.2.0]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.0
 [0.2.18]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.18
 [0.2.19]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.19
+[0.2.20]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.20

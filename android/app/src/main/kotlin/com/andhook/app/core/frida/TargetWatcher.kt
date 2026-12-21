@@ -192,6 +192,7 @@ class TargetWatcher(
         if (!server.serverInfo.connected) return
         val apps = runtime.enabledAppConfigs()
         if (apps.isEmpty()) return
+        val tickStartedAt = System.currentTimeMillis()
         val procs = runtime.listProcesses()
         if (procs.isEmpty()) return
         val alivePids = procs.map { it.pid }.toSet()
@@ -218,7 +219,9 @@ class TargetWatcher(
         for (cfg in apps) {
             val rt = runtime.getRuntime(cfg.pkg) ?: continue
             for (s in rt.sessions.values.toList()) {
-                if (s.pid !in alivePids) runtime.pruneDeadSession(cfg.pkg, s.sessionId, "pid ${s.pid} gone")
+                if (RuntimeManager.shouldPruneSession(s.createdAt, tickStartedAt, s.pid, alivePids)) {
+                    runtime.pruneDeadSession(cfg.pkg, s.sessionId, "pid ${s.pid} gone")
+                }
             }
         }
 

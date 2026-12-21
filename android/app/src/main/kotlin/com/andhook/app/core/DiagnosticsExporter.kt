@@ -28,6 +28,7 @@ object DiagnosticsExporter {
         "autostart" to s.autostart,
         "autoAttach" to s.autoAttach,
         "autoRelaunch" to s.autoRelaunch,
+        "spawnRelaunch" to s.spawnRelaunch,
         "autoAttachSubprocess" to s.autoAttachSubprocess,
         "prelude" to s.prelude,
         "maxRecordsMb" to s.maxRecordsMb,
