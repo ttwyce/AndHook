@@ -118,4 +118,20 @@ class ScriptLogTest {
         assertEquals("ready", rec.subType)
         assertTrue(rec.result.contains("no matching overload"))
     }
+
+    @Test
+    fun extensionStatusMapsToRecordAndLog() {
+        val ok = ScriptLog.parse("""{"type":"send","payload":{"type":"EXT_STATUS","ok":true,"result":"成功安装 8 项"}}""")
+        assertEquals("EXT_STATUS", ok.record?.type)
+        assertEquals("success", ok.record?.subType)
+        assertEquals("成功安装 8 项", ok.record?.result)
+        assertEquals("info", ok.log?.level)
+        assertTrue(ok.log!!.message.contains("成功安装 8 项"))
+
+        val bad = ScriptLog.parse("""{"type":"send","payload":{"type":"EXT_STATUS","ok":false,"result":"未启用具体扩展 Hook"}}""")
+        assertEquals("EXT_STATUS", bad.record?.type)
+        assertEquals("failed", bad.record?.subType)
+        assertEquals("error", bad.log?.level)
+        assertTrue(bad.log!!.message.contains("未启用具体扩展 Hook"))
+    }
 }

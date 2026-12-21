@@ -586,9 +586,45 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> {
     if (switches.isEmpty) {
       return EmptyState(icon: Icons.extension_outlined, title: s.t('无扩展元数据', 'No extension catalog'), subtitle: 'extensionOptions 未返回数据');
     }
+    Record? extStatus;
+    for (final r in _records) {
+      if (r.type == 'EXT_STATUS') {
+        extStatus = r;
+        break;
+      }
+    }
+    final statusOk = extStatus?.subType == 'success';
+    final statusColor = extStatus == null ? scheme.outline : (statusOk ? Colors.green : Colors.red);
+    final statusTitle = extStatus == null
+        ? s.t('扩展 Hook 状态', 'Extension hook status')
+        : (statusOk ? s.t('扩展 Hook 成功', 'Extension hooks installed') : s.t('扩展 Hook 失败', 'Extension hook failed'));
+    final statusDetail = extStatus == null
+        ? s.t('注入后在这里显示扩展 Hook 安装结果', 'Inject the app to see whether extension hooks installed')
+        : (extStatus.result.isNotEmpty ? extStatus.result : (statusOk ? 'OK' : 'failed'));
     return ListView(
       padding: const EdgeInsets.only(bottom: 32),
       children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: SectionCard(
+            padding: const EdgeInsets.all(12),
+            child: Row(children: [
+              Icon(
+                extStatus == null ? Icons.info_outline : (statusOk ? Icons.check_circle : Icons.error_outline),
+                color: statusColor,
+                size: 22,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(statusTitle, style: TextStyle(fontWeight: FontWeight.w700, color: statusColor, fontSize: 13)),
+                  const SizedBox(height: 2),
+                  Text(statusDetail, style: const TextStyle(fontSize: 12)),
+                ]),
+              ),
+            ]),
+          ),
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
           child: Row(children: [

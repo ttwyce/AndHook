@@ -70,6 +70,7 @@ object ScriptLog {
     private fun parseSendObject(obj: JSONObject, data: ByteArray?): Parsed {
         val rawType = obj.optString("type", "SEND").trim().ifBlank { "SEND" }
         if (rawType.equals("__AH_READY", ignoreCase = true)) return parseReadyProbe(obj)
+        if (rawType.equals("EXT_STATUS", ignoreCase = true)) return parseExtensionStatus(obj)
         val type = rawType.uppercase()
         if (type == "NET") return Parsed(net = obj)
 
@@ -112,6 +113,15 @@ object ScriptLog {
         val text = "[AndHook] $stage: $detail"
         val log = LogDraft(if (ok) "info" else "error", text)
         val rec = if (ok) null else Record(type = "ERROR", subType = "ready", result = detail)
+        return Parsed(record = rec, log = log)
+    }
+
+    /** Final installation report sent by the extensions script. */
+    private fun parseExtensionStatus(obj: JSONObject): Parsed {
+        val ok = obj.optBoolean("ok", false)
+        val detail = valueText(obj.opt("result")).ifBlank { if (ok) "扩展 Hook 已安装" else "扩展 Hook 安装失败" }
+        val rec = Record(type = "EXT_STATUS", subType = if (ok) "success" else "failed", result = detail)
+        val log = LogDraft(if (ok) "info" else "error", "[AndHook] extensions: $detail")
         return Parsed(record = rec, log = log)
     }
 
