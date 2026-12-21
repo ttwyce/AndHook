@@ -20,19 +20,28 @@ object DexDumpScript {
     const val MAX_RANGE_BYTES = 2048L * 1024 * 1024
     const val SCAN_BUDGET_MS = 40_000L
     const val STANDARD_BUDGET_MS = 22_000L
+    const val BANGCLE_SCAN_BUDGET_MS = 48_000L
+    const val BANGCLE_STANDARD_BUDGET_MS = 18_000L
     const val CHUNK_BYTES = 16 * 1024 * 1024
 
-    fun build(jobId: String): String {
+    fun build(jobId: String, packer: String = PackerProfiles.AUTO): String {
         val id = JSONObject.quote(jobId)
+        val resolved = PackerProfiles.resolveId(packer, null)
+        val bangcle = resolved == PackerProfiles.BANGCLE
+        val totalBudget = if (bangcle) BANGCLE_SCAN_BUDGET_MS else SCAN_BUDGET_MS
+        val standardBudget = if (bangcle) BANGCLE_STANDARD_BUDGET_MS else STANDARD_BUDGET_MS
+        val profileLit = JSONObject.quote(resolved)
         return """
 (function () {
   var jobId = $id;
+  var PROFILE = $profileLit;
+  var BANGCLE = $bangcle;
   var MAX_DEX = $MAX_DEX_BYTES;
   var MAX_TOTAL = $MAX_TOTAL_BYTES;
   var MAX_FILES = $MAX_FILES;
   var MAX_RANGE = $MAX_RANGE_BYTES;
-  var TOTAL_BUDGET = $SCAN_BUDGET_MS;
-  var STANDARD_BUDGET = $STANDARD_BUDGET_MS;
+  var TOTAL_BUDGET = ${totalBudget};
+  var STANDARD_BUDGET = ${standardBudget};
   var CHUNK = $CHUNK_BYTES;
   var startedAt = Date.now();
   var totalDeadline = startedAt + TOTAL_BUDGET;
@@ -40,7 +49,8 @@ object DexDumpScript {
   var stats = {
     ranges: 0, scannedBytes: 0, skippedRanges: 0, skippedLargeRanges: 0,
     found: 0, deepCandidates: 0, deepInvalid: 0,
-    sent: 0, sentBytes: 0, pathSent: 0, truncated: 0, invalid: 0, errors: 0, timedOut: false
+    sent: 0, sentBytes: 0, pathSent: 0, truncated: 0, invalid: 0, errors: 0, timedOut: false,
+    profile: PROFILE, corruptMagicHits: 0
   };
   var seen = {};
   var seenDeep = {};
@@ -69,7 +79,12 @@ object DexDumpScript {
     if (!path) score += 100;
     else if (/^\/memfd:/.test(path) || path.indexOf('/dev/ashmem') === 0 || path.indexOf('anon:') >= 0) score += 90;
     else if (path.indexOf('/data/data/') === 0 || path.indexOf('/data/user/') === 0 || path.indexOf('/data/app/') === 0) score += 50;
-    if (r.protection === 'rw-') score += 5;
+    if (BANGCLE) {
+      var lower = String(path).toLowerCase();
+      if (/\.(vdex|odex)$/.test(lower)) score += 85;
+      else if (path.indexOf('/data/data/') === 0 || path.indexOf('/data/user/') === 0) score += 60;
+      if (r.protection === 'rw-') score += 8;
+    } else if (r.protection === 'rw-') score += 5;
     return score;
   }
 
@@ -113,11 +128,11 @@ object DexDumpScript {
     }
   }
 
-  function checkDeepHit(basePtr, rangeEnd) {
+  function checkDeepHit(basePtr, rangeEnd, relaxedEndian) {
     try {
       if (basePtr.add(0x70).compare(rangeEnd) > 0) { stats.deepInvalid++; return; }
       var endian = basePtr.add(0x28).readU32();
-      if (endian !== 0x12345678 && endian !== 0x78563412) { stats.deepInvalid++; return; }
+      if (!relaxedEndian && endian !== 0x12345678 && endian !== 0x78563412) { stats.deepInvalid++; return; }
       var strSize = basePtr.add(0x38).readU32();
       var typeSize = basePtr.add(0x40).readU32();
       var classSize = basePtr.add(0x60).readU32();
@@ -155,6 +170,7 @@ object DexDumpScript {
       sentBytes += realSize;
       stats.sent = sentFiles;
       stats.sentBytes = sentBytes;
+      return true;
     } catch (e) {
       stats.errors++;
     }
@@ -314,13 +330,22 @@ object DexDumpScript {
     }
 
     // Pass 2: deep search for DEX headers whose magic was wiped or damaged by a packer.
-    var deepPatterns = ['70 00 00 00 78 56 34 12', '70 00 00 00 12 34 56 78'];
+    var deepSpecs = [
+      { pattern: '70 00 00 00 78 56 34 12', back: 0x24, corruptMagic: false },
+      { pattern: '70 00 00 00 12 34 56 78', back: 0x24, corruptMagic: false }
+    ];
+    if (BANGCLE) {
+      // Bangcle sometimes keeps "dex\n" but destroys the version bytes.
+      deepSpecs.push({ pattern: '64 65 78 0a', back: 0x0, corruptMagic: true });
+    }
     var deepStopped = false;
-    for (var dp = 0; dp < deepPatterns.length && !deepStopped; dp++) {
+    for (var dp = 0; dp < deepSpecs.length && !deepStopped; dp++) {
+      var spec = deepSpecs[dp];
       for (var d = 0; d < targets.length; d++) {
         if (Date.now() >= totalDeadline) { stats.timedOut = true; deepStopped = true; break; }
-        var okDeep = scanRange(targets[d], deepPatterns[dp], 'deep', function (hit, end) {
-          checkDeepHit(hit.sub(0x24), end);
+        var okDeep = scanRange(targets[d], spec.pattern, 'deep', function (hit, end) {
+          var accepted = checkDeepHit(spec.back ? hit.sub(spec.back) : hit, end, !!spec.corruptMagic);
+          if (spec.corruptMagic && accepted) stats.corruptMagicHits++;
         });
         if (!okDeep) { deepStopped = true; break; }
       }
@@ -350,6 +375,7 @@ class DexDumpCollector(
     private val maxTotalBytes: Long = DexDumpScript.MAX_TOTAL_BYTES.toLong(),
     private val maxFiles: Int = DexDumpScript.MAX_FILES,
     private val parseDex: (ByteArray) -> DexParser.DexFile = { DexParser.parse(it) },
+    val packer: String = "auto",
 ) {
     data class DumpFile(
         val tempPath: String,
@@ -358,6 +384,9 @@ class DexDumpCollector(
         val classes: Int,
         val methods: Int,
         val address: String,
+        val shell: Boolean = false,
+        val stubMethods: Int = 0,
+        val shellClasses: Int = 0,
     )
 
     data class DumpResult(
@@ -370,6 +399,7 @@ class DexDumpCollector(
         val stats: Map<String, Any?>,
         val files: List<DumpFile>,
         val tempDir: String,
+        val packer: String = "auto",
     )
 
     private val lock = Any()
@@ -464,7 +494,14 @@ class DexDumpCollector(
                 if (!tempDir.exists() && !tempDir.mkdirs()) throw java.io.IOException("无法创建临时目录")
                 val out = File(tempDir, "dex_${files.size + 1}.dex")
                 out.writeBytes(bytes)
-                files.add(DumpFile(out.absolutePath, bytes.size.toLong(), md5, parsed.classes.size, parsed.methodCount, address))
+                val analysis = runCatching { PackerProfiles.analyze(packer, parsed) }
+                    .getOrDefault(PackerProfiles.DexAnalysis(false, 0, 0))
+                files.add(
+                    DumpFile(
+                        out.absolutePath, bytes.size.toLong(), md5, parsed.classes.size, parsed.methodCount, address,
+                        analysis.shell, analysis.stubMethods, analysis.shellClasses,
+                    )
+                )
                 hashes.add(md5)
                 savedBytes += bytes.size
                 if (wasRepaired) repaired++
@@ -488,6 +525,8 @@ class DexDumpCollector(
             stats["repaired"] = repaired
             stats["writeErrors"] = writeErrors
             stats["savedBytes"] = savedBytes
+            stats["shellDexes"] = files.count { it.shell }
+            stats["stubMethods"] = files.sumOf { it.stubMethods }
         }
         val err = error
         return DumpResult(
@@ -500,6 +539,7 @@ class DexDumpCollector(
             stats = stats,
             files = synchronized(lock) { files.toList() },
             tempDir = tempDir.absolutePath,
+            packer = packer,
         )
     }
 
@@ -581,6 +621,9 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                         put("classes", f.classes)
                         put("methods", f.methods)
                         put("address", f.address)
+                        put("shell", f.shell)
+                        put("stubMethods", f.stubMethods)
+                        put("shellClasses", f.shellClasses)
                     })
                 }
                 val statsObj = JSONObject()
@@ -591,6 +634,8 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                     put("pid", r.pid)
                     put("createdAt", System.currentTimeMillis())
                     put("durationMs", r.durationMs)
+                    put("packer", r.packer.ifBlank { PackerProfiles.AUTO })
+                    put("packerLabel", PackerProfiles.labelFor(r.packer.ifBlank { PackerProfiles.AUTO }))
                     put("stats", statsObj)
                     put("totalBytes", dexArr.length().let { n -> (0 until n).sumOf { dexArr.getJSONObject(it).optLong("size") } })
                     put("dexes", dexArr)
@@ -604,6 +649,7 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
                     "stats" to r.stats,
                     "durationMs" to r.durationMs,
                     "message" to "已提取 ${dexArr.length()} 个 DEX" +
+                        (r.files.sumOf { it.stubMethods }.let { if (it > 0) "（提示：$it 个方法疑似被抽取，代码未还原）" else "" }) +
                         if (r.ok) "" else "（扫描未完整结束，已保存已找到的部分：${r.error.take(80)}）",
                     "warning" to if (r.ok) "" else r.error.take(300),
                 )
@@ -713,9 +759,9 @@ class DexDumpStore(private val rootDir: File, private val exportDir: File) {
 
         fun statsLine(stats: Map<String, Any?>): String {
             val keys = listOf(
-                "ranges", "scannedBytes", "found", "deepCandidates", "deepInvalid", "sent",
-                "pathSent", "saved", "repaired", "duplicates", "invalidDex", "truncated",
-                "errors", "timedOut",
+                "ranges", "scannedBytes", "found", "deepCandidates", "deepInvalid", "corruptMagicHits",
+                "sent", "pathSent", "saved", "repaired", "shellDexes", "stubMethods", "duplicates",
+                "invalidDex", "truncated", "errors", "timedOut",
             )
             return keys.filter { stats.containsKey(it) }.joinToString(" ") { k ->
                 val v = stats[k]

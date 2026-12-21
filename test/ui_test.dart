@@ -151,6 +151,20 @@ class _FakeBridge implements CoreBridge {
           ],
           'errors': [],
         };
+      case 'dexDumpProfiles':
+        return {
+          'profiles': [
+            {'id': 'auto', 'label': '自动识别', 'description': '自动选择策略', 'tip': ''},
+            {'id': 'bangcle', 'label': '梆梆', 'description': '梆梆专版策略', 'tip': '先点遍目标页面'},
+            {'id': '360', 'label': '360加固', 'description': '360 基础策略', 'tip': ''},
+            {'id': 'tencent', 'label': '腾讯乐固', 'description': '乐固基础策略', 'tip': ''},
+            {'id': 'ijiami', 'label': '爱加密', 'description': '爱加密基础策略', 'tip': ''},
+            {'id': 'naga', 'label': '娜迦', 'description': '娜迦基础策略', 'tip': ''},
+            {'id': 'self', 'label': '自研/其他', 'description': '通用策略', 'tip': ''},
+          ],
+          'detected': {'packer': 'bangcle', 'label': '梆梆加固企业版', 'evidence': ['lib/libDexHelper.so'], 'confidence': 90},
+          'apkCount': 1,
+        };
       case 'dexDumpList':
         return {
           'pkg': args?['pkg'],
@@ -162,9 +176,11 @@ class _FakeBridge implements CoreBridge {
               'createdAt': 1766300000000,
               'durationMs': 1200,
               'totalBytes': 2048,
+              'packer': 'bangcle',
+              'packerLabel': '梆梆加固企业版',
               'stats': {'ranges': 12, 'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576},
               'dexes': [
-                {'file': 'dex_1.dex', 'size': 2048, 'md5': 'abcdef0123456789', 'classes': 2, 'methods': 4, 'address': '0x1000'},
+                {'file': 'dex_1.dex', 'size': 2048, 'md5': 'abcdef0123456789', 'classes': 2, 'methods': 4, 'address': '0x1000', 'shell': true, 'stubMethods': 3},
               ],
             }
           ],
@@ -184,12 +200,16 @@ class _FakeBridge implements CoreBridge {
             'message': '扫描超时（仅扫描了部分内存），未在内存中找到可导出的 DEX',
           };
         }
+        final requested = '${args?['packer'] ?? 'auto'}';
+        final resolved = requested == 'auto' ? 'bangcle' : requested;
         return {
           'ok': true,
           'saved': 1,
           'batch': {'id': 'b123abc'},
+          'packer': resolved,
+          'packerLabel': resolved == 'bangcle' ? '梆梆加固企业版' : requested,
           'durationMs': 1200,
-          'stats': {'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576, 'found': 3, 'deepCandidates': 1, 'repaired': 1, 'pathSent': 1},
+          'stats': {'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576, 'found': 3, 'deepCandidates': 1, 'corruptMagicHits': 1, 'repaired': 1, 'pathSent': 1, 'shellDexes': 1, 'stubMethods': 3},
           'message': '已提取 1 个 DEX',
         };
       case 'dexDumpParse':
@@ -561,28 +581,70 @@ void main() {
     ));
     await tester.pumpAndSettle();
     expect(bridge.calls.where((c) => c == 'dexDumpList').length, 1);
+    expect(bridge.calls.where((c) => c == 'dexDumpProfiles').length, 1);
+    expect(find.textContaining('已识别：梆梆加固企业版'), findsOneWidget);
+    expect(find.text('脱壳分类'), findsOneWidget);
+    expect(find.text('梆梆'), findsOneWidget);
+    expect(find.text('360加固'), findsOneWidget);
+    expect(find.text('腾讯乐固'), findsOneWidget);
+    expect(find.text('爱加密'), findsOneWidget);
+    expect(find.text('娜迦'), findsOneWidget);
+    expect(find.text('自研/其他'), findsOneWidget);
     expect(find.text('批次 b123abc'), findsOneWidget);
     expect(find.text('dex_1.dex'), findsOneWidget);
     expect(find.textContaining('2 类 · 4 方法'), findsOneWidget);
     expect(find.textContaining('md5 abcdef01'), findsOneWidget);
+    expect(find.textContaining('疑似壳 DEX'), findsOneWidget);
+    expect(find.textContaining('方法未还原 3'), findsOneWidget);
 
     await tester.tap(find.text('开始脱壳'));
     await tester.pumpAndSettle();
     expect(bridge.calls.where((c) => c == 'dexDumpRun').length, 1);
+    expect(bridge.lastArgs['dexDumpRun']?['packer'], 'auto');
     expect(find.text('本次结果'), findsOneWidget);
     expect(find.text('保存 1'), findsOneWidget);
+    expect(find.text('策略 梆梆加固企业版'), findsOneWidget);
+    expect(find.text('损坏魔数命中 1'), findsOneWidget);
+    expect(find.text('疑似壳 DEX 1'), findsOneWidget);
+    expect(find.text('方法未还原 3'), findsOneWidget);
+    expect(find.textContaining('未还原（抽取/NOP）'), findsOneWidget);
     expect(find.textContaining('超限'), findsNothing);
 
+    await tester.ensureVisible(find.text('导出 ZIP'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('导出 ZIP'));
     await tester.pumpAndSettle();
     expect(bridge.calls.where((c) => c == 'dexDumpExport').length, 1);
 
+    await tester.ensureVisible(find.byTooltip('删除'));
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('删除'));
     await tester.pumpAndSettle();
     expect(find.text('确定'), findsOneWidget);
     await tester.tap(find.text('确定'));
     await tester.pumpAndSettle();
     expect(bridge.calls.where((c) => c == 'dexDumpDelete').length, 1);
+  });
+
+  testWidgets('DexDumpPage lets user pick a packer profile and sends it to dump', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.binding.setSurfaceSize(const Size(430, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const DexDumpPage(pkg: 'com.demo.one'),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('梆梆'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前策略：梆梆 · 增强'), findsOneWidget);
+    expect(find.textContaining('先点遍目标页面'), findsWidgets);
+    await tester.tap(find.text('开始脱壳'));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['dexDumpRun']?['packer'], 'bangcle');
   });
 
   testWidgets('DexDumpPage shows zero-result summary with deep-search diagnostics', (tester) async {
@@ -596,6 +658,8 @@ void main() {
         home: const DexDumpPage(pkg: 'com.demo.one'),
       ),
     ));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('开始脱壳'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('开始脱壳'));
     await tester.pumpAndSettle();

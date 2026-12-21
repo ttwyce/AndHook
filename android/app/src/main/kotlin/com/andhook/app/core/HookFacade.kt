@@ -384,6 +384,7 @@ class HookFacade(private val context: Context) {
         "dexFiles" -> dexFiles(a.str("pkg"))
         "dexParse" -> dexParse(a)
         "dexDumpRun" -> dexDumpRun(a)
+        "dexDumpProfiles" -> dexDumpProfiles(a)
         "dexDumpList" -> {
             val pkg = a.str("pkg").trim()
             requirePkg(pkg)
@@ -1035,20 +1036,41 @@ class HookFacade(private val context: Context) {
             com.andhook.app.core.hook.DexView.classesPayload(dex, a.str("query"), a.int("limit", 100))
     }
 
+    private fun dexDumpProfiles(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").trim()
+        requirePkg(pkg)
+        val apks = com.andhook.app.core.frida.PackerProfiles.installedApks(appContext, pkg)
+        val detected = com.andhook.app.core.frida.PackerProfiles.detect(apks)
+        return mapOf(
+            "profiles" to com.andhook.app.core.frida.PackerProfiles.ALL.map { it.toMap() },
+            "detected" to detected?.toMap(),
+            "apkCount" to apks.size,
+        )
+    }
+
     private fun dexDumpRun(a: JSONObject): Map<String, Any?> {
         val pkg = a.str("pkg").trim()
         requirePkg(pkg)
-        engineLog.info("dex dump requested: $pkg")
-        val timeout = if (a.has("timeoutMs")) a.optLong("timeoutMs", 50_000L) else 50_000L
+        val PP = com.andhook.app.core.frida.PackerProfiles
+        val requested = a.str("packer").trim().ifBlank { PP.AUTO }
+        val apks = PP.installedApks(appContext, pkg)
+        val detected = PP.detect(apks)
+        val resolved = PP.resolveId(requested, detected)
+        val defaultTimeout = if (resolved == PP.BANGCLE) 65_000L else 50_000L
+        val timeout = if (a.has("timeoutMs")) a.optLong("timeoutMs", defaultTimeout) else defaultTimeout
+        engineLog.info(
+            "dex dump requested: $pkg packer=$requested resolved=$resolved" +
+                (detected?.let { " detected=${it.label}" } ?: ""),
+        )
         val res = try {
-            runtime.dumpDexMemory(pkg, timeout)
+            runtime.dumpDexMemory(pkg, timeout, resolved)
         } catch (t: Throwable) {
             engineLog.error("dex dump failed before scan: $pkg error=${(t.message ?: t.javaClass.simpleName).take(300)}", pkg)
             throw t
         }
         val statsLine = com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)
         engineLog.info(
-            "dex dump scan: $pkg ok=${res.ok} durationMs=${res.durationMs} files=${res.files.size} stats={$statsLine}" +
+            "dex dump scan: $pkg packer=$resolved ok=${res.ok} durationMs=${res.durationMs} files=${res.files.size} stats={$statsLine}" +
                 (if (res.error.isNotBlank()) " error=${res.error.take(300)}" else ""),
             pkg,
         )
@@ -1060,8 +1082,12 @@ class HookFacade(private val context: Context) {
             throw t
         }
         val count = saved["saved"] as? Int ?: 0
-        engineLog.info("dex dump finished: $pkg saved=$count stats={${com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)}}", pkg)
-        return saved
+        engineLog.info("dex dump finished: $pkg packer=$resolved saved=$count stats={${com.andhook.app.core.frida.DexDumpStore.statsLine(res.stats)}}", pkg)
+        return saved.toMutableMap().apply {
+            put("packer", resolved)
+            put("packerLabel", PP.labelFor(resolved, detected))
+            put("detected", detected?.toMap())
+        }
     }
 
     private fun dexDumpExport(a: JSONObject): Map<String, Any?> {

@@ -26,6 +26,7 @@ object DexView {
                         "descriptor" to m.descriptor,
                         "accessFlags" to m.accessFlags,
                         "static" to ((m.accessFlags and 0x8) != 0),
+                        "hasCode" to m.hasCode,
                     )
                 },
                 "fields" to c.fields.map { f ->

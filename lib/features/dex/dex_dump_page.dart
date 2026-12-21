@@ -18,7 +18,20 @@ class DexDumpPage extends ConsumerStatefulWidget {
 }
 
 class _DexDumpPageState extends ConsumerState<DexDumpPage> {
+  static const _fallbackProfiles = <Map<String, dynamic>>[
+    {'id': 'auto', 'label': '自动识别', 'description': '根据 APK 内的壳库 / Manifest 特征自动选择脱壳策略；未识别时按自研/通用模式扫描。', 'tip': ''},
+    {'id': 'bangcle', 'label': '梆梆', 'description': '梆梆专版（含企业版 libDexHelper）：优先匿名、memfd、dex 缓存与数据目录内存；支持被抹掉魔数/版本号的 DEX 头修复、疑似壳 DEX 标记和方法抽取检测。', 'tip': '梆梆企业版业务 DEX 多为懒加载：先把目标应用各页面点一遍再脱壳。'},
+    {'id': '360', 'label': '360加固', 'description': '360 加固基础策略：通用内存扫描 + 深度头修复。', 'tip': ''},
+    {'id': 'tencent', 'label': '腾讯乐固', 'description': '腾讯乐固基础策略：通用内存扫描 + 深度头修复。', 'tip': ''},
+    {'id': 'ijiami', 'label': '爱加密', 'description': '爱加密基础策略：通用内存扫描 + 深度头修复。', 'tip': ''},
+    {'id': 'naga', 'label': '娜迦', 'description': '娜迦基础策略：通用内存扫描 + 深度头修复。', 'tip': ''},
+    {'id': 'self', 'label': '自研/其他', 'description': '未识别或自研壳通用策略：全内存标准扫描 + 深度头修复。', 'tip': ''},
+  ];
   List<Map<String, dynamic>> _batches = [];
+  List<Map<String, dynamic>> _profiles = List<Map<String, dynamic>>.of(_fallbackProfiles);
+  Map<String, dynamic>? _detected;
+  bool _profilesLoaded = false;
+  String _packer = 'auto';
   bool _loading = true;
   bool _running = false;
   String? _error;
@@ -28,6 +41,39 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
   void initState() {
     super.initState();
     _load();
+    _loadProfiles();
+  }
+
+  Future<void> _loadProfiles() async {
+    try {
+      final r = asMap(await ref.read(bridgeProvider).invoke('dexDumpProfiles', {'pkg': widget.pkg}));
+      if (!mounted) return;
+      final list = asMapList(r['profiles']);
+      final det = r['detected'];
+      setState(() {
+        if (list.isNotEmpty) _profiles = list;
+        _detected = det is Map ? asMap(det) : null;
+        _profilesLoaded = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _profilesLoaded = true);
+    }
+  }
+
+  Map<String, dynamic> get _currentProfile {
+    for (final p in _profiles) {
+      if ('${p['id']}' == _packer) return p;
+    }
+    return _fallbackProfiles.first;
+  }
+
+  String get _currentLabel {
+    if (_packer == 'auto') {
+      final d = _detected;
+      if (d != null && '${d['label'] ?? ''}'.isNotEmpty) return '自动 → ${d['label']}';
+      return '自动（通用）';
+    }
+    return '${_currentProfile['label'] ?? _packer}';
   }
 
   String _errText(Object e) {
@@ -66,7 +112,10 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
       _lastSummary = null;
     });
     try {
-      final r = asMap(await ref.read(bridgeProvider).invoke('dexDumpRun', {'pkg': widget.pkg}));
+      final r = asMap(await ref.read(bridgeProvider).invoke('dexDumpRun', {
+        'pkg': widget.pkg,
+        'packer': _packer,
+      }));
       if (!mounted) return;
       setState(() {
         _running = false;
@@ -153,10 +202,65 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
                     '加壳应用的真正代码会在运行时解密到内存。开始后会先确保目标已注入（未注入时自动注入）：先收集 ClassLoader 中仍存在的 DEX 文件，再扫描可读内存中的 DEX（035–041）；被壳抹掉或改坏文件头时会自动尝试修复（深度搜索）。目标需处于运行状态。',
                     style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant, height: 1.5),
                   ),
+                  const SizedBox(height: 10),
+                  Text('脱壳分类', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: scheme.onSurface)),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      for (final p in _profiles)
+                        ChoiceChip(
+                          label: Text('${p['label'] ?? p['id']}', style: const TextStyle(fontSize: 12)),
+                          selected: _packer == '${p['id']}',
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          onSelected: _running ? null : (v) {
+                            if (v) setState(() => _packer = '${p['id']}');
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(children: [
+                    Icon(
+                      _detected != null ? Icons.verified_outlined : Icons.search_off_outlined,
+                      size: 15,
+                      color: _detected != null ? Colors.green : scheme.outline,
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        _detected != null
+                            ? '已识别：${_detected!['label']}（${asStringList(_detected!['evidence']).join('、')}）'
+                            : (_profilesLoaded ? '未识别到常见加固特征；自动模式将按自研/通用策略扫描' : '正在识别加固类型…'),
+                        style: TextStyle(fontSize: 11, color: _detected != null ? Colors.green.shade700 : scheme.outline, height: 1.35),
+                      ),
+                    ),
+                  ]),
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(
+                        '当前策略：$_currentLabel${_packer == 'bangcle' ? ' · 增强' : ''}',
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: scheme.onSurface),
+                      ),
+                      const SizedBox(height: 2),
+                      Text('${_currentProfile['description'] ?? ''}', style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant, height: 1.4)),
+                      if ('${_currentProfile['tip'] ?? ''}'.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text('提示：${_currentProfile['tip']}', style: TextStyle(fontSize: 11, color: scheme.outline, height: 1.4)),
+                      ],
+                    ]),
+                  ),
                   const SizedBox(height: 6),
                   Text(
-                    '· 加固应用（如梆梆企业版）请先把目标应用各页面点一遍，让业务类加载后再脱壳；首次只出壳 DEX 可返回目标多点几次再重试\n'
-                    '· 单次最多 50 个 DEX / 128 MB，单个最大 64 MB；扫描约 40 秒，超时会返回已找到的部分结果\n'
+                    '· 单次最多 50 个 DEX / 128 MB，单个最大 64 MB；通用约 40 秒、梆梆专版约 48 秒，超时会返回已找到的部分结果\n'
                     '· 仅用于自己拥有或已获授权的应用；仍失败可查看软件内日志了解详细统计',
                     style: TextStyle(fontSize: 11, color: scheme.outline, height: 1.5),
                   ),
@@ -209,19 +313,27 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
     final deepCandidates = (stats['deepCandidates'] as num?)?.toInt() ?? 0;
     final repaired = (stats['repaired'] as num?)?.toInt() ?? 0;
     final pathSent = (stats['pathSent'] as num?)?.toInt() ?? 0;
+    final corruptMagic = (stats['corruptMagicHits'] as num?)?.toInt() ?? 0;
+    final shellDexes = (stats['shellDexes'] as num?)?.toInt() ?? 0;
+    final stubMethods = (stats['stubMethods'] as num?)?.toInt() ?? 0;
     final timedOut = stats['timedOut'] == true;
     final durationMs = (r['durationMs'] as num?)?.toInt() ?? 0;
+    final packerLabel = '${r['packerLabel'] ?? ''}';
     return SectionCard(
       title: '本次结果',
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Wrap(spacing: 6, runSpacing: 6, children: [
           Pill(label: '保存 $saved', color: saved > 0 ? Colors.green : Colors.orange, icon: saved > 0 ? Icons.check_circle_outline : Icons.info_outline),
+          if (packerLabel.isNotEmpty) Pill(label: '策略 $packerLabel', color: scheme.secondary, icon: Icons.category_outlined),
           Pill(label: '扫描 ${formatBytes(scanned)}', color: scheme.primary, icon: Icons.memory),
           if (ranges > 0) Pill(label: '内存区间 $ranges', color: scheme.outline),
           Pill(label: '耗时 ${(durationMs / 1000).toStringAsFixed(1)}s', color: scheme.tertiary, icon: Icons.timer_outlined),
           if (found > 0) Pill(label: 'DEX 头命中 $found', color: scheme.primary),
           if (deepCandidates > 0) Pill(label: '深度候选 $deepCandidates', color: scheme.primary),
+          if (corruptMagic > 0) Pill(label: '损坏魔数命中 $corruptMagic', color: scheme.primary),
           if (repaired > 0) Pill(label: '修复文件头 $repaired', color: Colors.green),
+          if (shellDexes > 0) Pill(label: '疑似壳 DEX $shellDexes', color: Colors.orange),
+          if (stubMethods > 0) Pill(label: '方法未还原 $stubMethods', color: Colors.orange, icon: Icons.warning_amber),
           if (pathSent > 0) Pill(label: '类加载器文件 $pathSent', color: Colors.green),
           if (timedOut) Pill(label: '扫描超时（部分内存）', color: Colors.orange, icon: Icons.warning_amber),
           if (duplicates > 0) Pill(label: '重复跳过 $duplicates', color: scheme.outline),
@@ -230,11 +342,18 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
           if (truncated > 0) Pill(label: '超限跳过 $truncated', color: Colors.orange, icon: Icons.warning_amber),
           if (errors > 0) Pill(label: '读取错误 $errors', color: Colors.orange),
         ]),
+        if (stubMethods > 0) ...[
+          const SizedBox(height: 8),
+          Text(
+            '检测到 $stubMethods 个方法代码未还原（抽取/NOP）：这部分方法体不在内存 DEX 中，仅靠内存 dump 无法还原，需要方法级回填。',
+            style: TextStyle(fontSize: 11, color: Colors.orange.shade800, height: 1.5),
+          ),
+        ],
         if (saved == 0) ...[
           const SizedBox(height: 8),
           Text(
             timedOut
-                ? '扫描超时，只覆盖了部分内存。建议把目标应用各页面点一遍后重试，或直接查看软件内日志里的详细统计。'
+                ? '扫描超时，只覆盖了部分内存。建议先把目标应用各页面点一遍后重试，或直接查看软件内日志里的详细统计。'
                 : '没有提取到 DEX。加固应用（如梆梆企业版）请先把目标应用各页面点一遍让业务类加载，再返回重试；仍失败可查看软件内日志。',
             style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant, height: 1.5),
           ),
@@ -252,6 +371,7 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
     final totalBytes = (batch['totalBytes'] as num?)?.toInt() ??
         dexes.fold<int>(0, (a, d) => a + ((d['size'] as num?)?.toInt() ?? 0));
     final truncated = (stats['truncated'] as num?)?.toInt() ?? 0;
+    final packerLabel = '${batch['packerLabel'] ?? ''}';
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -263,7 +383,7 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
                 Text('批次 ${batch['id']}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 2),
                 Text(
-                  '${dexes.length} 个 DEX · ${formatBytes(totalBytes)} · ${formatTime(createdAt)}${pid > 0 ? ' · PID $pid' : ''}',
+                  '${dexes.length} 个 DEX · ${formatBytes(totalBytes)} · ${formatTime(createdAt)}${pid > 0 ? ' · PID $pid' : ''}${packerLabel.isNotEmpty ? ' · $packerLabel' : ''}',
                   style: TextStyle(fontSize: 11, color: scheme.outline),
                 ),
               ]),
@@ -292,7 +412,9 @@ class _DexDumpPageState extends ConsumerState<DexDumpPage> {
             title: Text('${dex['file']}', style: const TextStyle(fontSize: 13, fontFamily: 'monospace', fontWeight: FontWeight.w600)),
             subtitle: Text(
               '${formatBytes((dex['size'] as num?)?.toInt() ?? 0)} · ${dex['classes'] ?? 0} 类 · ${dex['methods'] ?? 0} 方法'
-              ' · md5 ${'${dex['md5'] ?? ''}'.padRight(8).substring(0, 8)}',
+              ' · md5 ${'${dex['md5'] ?? ''}'.padRight(8).substring(0, 8)}'
+              '${dex['shell'] == true ? ' · 疑似壳 DEX' : ''}'
+              '${((dex['stubMethods'] as num?)?.toInt() ?? 0) > 0 ? ' · 方法未还原 ${(dex['stubMethods'] as num).toInt()}' : ''}',
               style: const TextStyle(fontSize: 11),
               overflow: TextOverflow.ellipsis,
             ),

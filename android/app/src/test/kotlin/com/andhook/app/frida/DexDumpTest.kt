@@ -5,6 +5,7 @@ import com.andhook.app.core.frida.DexDumpCollector
 import com.andhook.app.core.frida.DexDumpScript
 import com.andhook.app.core.frida.DexDumpStore
 import com.andhook.app.core.frida.DexHeaderRepair
+import com.andhook.app.core.frida.PackerProfiles
 import com.andhook.app.core.hook.DexParser
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -17,7 +18,9 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 class DexDumpTest {
 
@@ -256,6 +259,112 @@ class DexDumpTest {
         assertTrue((partialSaved["message"] as String).contains("部分"))
         assertTrue((partialSaved["warning"] as String).contains("扫描超时"))
         assertFalse(partialTmp.exists())
+    }
+
+    private fun makeApk(name: String, entries: Map<String, ByteArray>): File {
+        val f = File(tmpDir("apk"), name)
+        ZipOutputStream(f.outputStream()).use { z ->
+            for ((k, v) in entries) {
+                z.putNextEntry(ZipEntry(k)); z.write(v); z.closeEntry()
+            }
+        }
+        return f
+    }
+
+    @Test fun packerProfilesDetectBangcleAndOtherPackers() {
+        val bang = makeApk("bang.apk", mapOf("lib/arm64-v8a/libDexHelper.so" to byteArrayOf(1)))
+        val det = PackerProfiles.detect(listOf(bang))
+        assertNotNull(det)
+        assertEquals(PackerProfiles.BANGCLE, det!!.packer)
+        assertEquals("梆梆加固企业版", det.label)
+        assertTrue(det.evidence.any { it.contains("libDexHelper.so") })
+        assertEquals(PackerProfiles.BANGCLE, PackerProfiles.resolveId(PackerProfiles.AUTO, det))
+        assertEquals(PackerProfiles.QIHOO, PackerProfiles.resolveId("360", det))
+
+        val free = makeApk("free.apk", mapOf("lib/armeabi/libSecShell.so" to byteArrayOf(1)))
+        val freeDet = PackerProfiles.detect(listOf(free))
+        assertEquals(PackerProfiles.BANGCLE, freeDet?.packer)
+        assertEquals("梆梆加固", freeDet?.label)
+
+        val q = makeApk("q.apk", mapOf("lib/arm64-v8a/libjiagu_a64.so" to byteArrayOf(1)))
+        assertEquals(PackerProfiles.QIHOO, PackerProfiles.detect(listOf(q))?.packer)
+
+        val manifestOnly = makeApk("m.apk", mapOf("AndroidManifest.xml" to "xx com.secneo.apkwrapper.H yy".toByteArray()))
+        assertEquals("梆梆加固企业版", PackerProfiles.detect(listOf(manifestOnly))?.label)
+
+        val plain = makeApk("plain.apk", mapOf("classes.dex" to byteArrayOf(1)))
+        assertEquals(null, PackerProfiles.detect(listOf(plain)))
+        assertEquals(PackerProfiles.SELF, PackerProfiles.resolveId(PackerProfiles.AUTO, null))
+    }
+
+    @Test fun bangcleScriptAddsCorruptMagicPassAndLongerBudget() {
+        val base = DexDumpScript.build("job-a")
+        assertTrue(base.contains("var BANGCLE = false;"))
+        assertTrue(base.contains("TOTAL_BUDGET = 40000;"))
+        assertFalse(base.contains("var PROFILE = \"bangcle\";"))
+
+        val js = DexDumpScript.build("job-b", PackerProfiles.BANGCLE)
+        assertTrue(js.contains("var PROFILE = \"bangcle\";"))
+        assertTrue(js.contains("var BANGCLE = true;"))
+        assertTrue(js.contains("corruptMagic: true"))
+        assertTrue(js.contains("64 65 78 0a"))
+        assertTrue(js.contains("TOTAL_BUDGET = ${DexDumpScript.BANGCLE_SCAN_BUDGET_MS};"))
+        assertTrue(js.contains("STANDARD_BUDGET = ${DexDumpScript.BANGCLE_STANDARD_BUDGET_MS};"))
+        assertTrue(js.contains(".test(lower")) // vdex/odex priority
+    }
+
+    @Test fun analyzeFlagsShellDexAndExtractedMethods() {
+        val shellClass = DexParser.DexClass(
+            "Lcom/secneo/apkwrapper/H;", "android.app.Application", 1,
+            listOf(
+                DexParser.DexMethod("a", "()V", 0, 0, hasCode = false),
+                DexParser.DexMethod("nativeOne", "()V", 0x100, 1, hasCode = false),
+                DexParser.DexMethod("hasCode", "()V", 0, 2, hasCode = true),
+            ),
+            emptyList(),
+        )
+        val shellDex = DexParser.DexFile(listOf(shellClass), 3, 5)
+        val a = PackerProfiles.analyze(PackerProfiles.BANGCLE, shellDex)
+        assertTrue(a.shell)
+        assertEquals(1, a.shellClasses)
+        assertEquals(1, a.stubMethods)
+
+        val bizClass = DexParser.DexClass("Lcom/demo/App;", "android.app.Application", 1, emptyList(), emptyList())
+        val biz = PackerProfiles.analyze(PackerProfiles.BANGCLE, DexParser.DexFile(listOf(bizClass), 0, 1))
+        assertFalse(biz.shell)
+        assertEquals(0, biz.stubMethods)
+    }
+
+    @Test fun collectorRecordsShellAndStubMetadata() {
+        val dir = tmpDir("collector-shell")
+        val shellClass = DexParser.DexClass(
+            "Lcom/secneo/apkwrapper/H;", "android.app.Application", 1,
+            listOf(DexParser.DexMethod("a", "()V", 0, 0, hasCode = false)), emptyList(),
+        )
+        val parsed = DexParser.DexFile(listOf(shellClass), 1, 1)
+        val collector = DexDumpCollector(
+            "jobs", "com.demo.one", 1, dir,
+            parseDex = { parsed }, packer = PackerProfiles.BANGCLE,
+        )
+        collector.onRawMessage(dumpMsg("jobs", "0x1000", 5), "shell".toByteArray())
+        collector.onRawMessage(doneMsg("jobs"), null)
+        val r = collector.finish()
+        assertEquals(PackerProfiles.BANGCLE, r.packer)
+        assertEquals(1, r.files.size)
+        assertTrue(r.files[0].shell)
+        assertEquals(1, r.files[0].stubMethods)
+        assertEquals(1, r.stats["shellDexes"])
+        assertEquals(1, r.stats["stubMethods"])
+
+        val store = DexDumpStore(tmpDir("root-s"), tmpDir("exp-s"))
+        val saved = store.saveDump("com.demo.one", r)
+        val batch = saved["batch"] as Map<*, *>
+        assertEquals(PackerProfiles.BANGCLE, batch["packer"])
+        assertEquals("梆梆", batch["packerLabel"])
+        val dex = (batch["dexes"] as List<*>)[0] as Map<*, *>
+        assertEquals(true, dex["shell"])
+        assertEquals(1, dex["stubMethods"])
+        assertTrue((saved["message"] as String).contains("疑似被抽取"))
     }
 
     /** Tiny structurally valid DEX (same layout as DexParserTest) for store parse round-trip. */

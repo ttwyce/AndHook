@@ -13,7 +13,7 @@ object DexParser {
 
     class DexFormatException(message: String) : RuntimeException(message)
 
-    data class DexMethod(val name: String, val descriptor: String, val accessFlags: Int, val methodIdx: Int = 0)
+    data class DexMethod(val name: String, val descriptor: String, val accessFlags: Int, val methodIdx: Int = 0, val hasCode: Boolean = true)
     data class DexField(val name: String, val descriptor: String, val accessFlags: Int, val fieldIdx: Int = 0)
 
     data class DexClass(
@@ -145,9 +145,9 @@ object DexParser {
                 repeat(directMethods + virtualMethods) {
                     methodIdx += cur.uleb128()
                     val flags = cur.uleb128()
-                    cur.uleb128() // code_off (ignored)
+                    val codeOff = cur.uleb128()
                     val m = methodIds.getOrNull(methodIdx)
-                    if (m != null) methods.add(DexMethod(m.first, m.second, flags, methodIdx))
+                    if (m != null) methods.add(DexMethod(m.first, m.second, flags, methodIdx, codeOff != 0))
                 }
             }
             classes.add(DexClass(descriptor, superDesc, accessFlags, methods, fields))

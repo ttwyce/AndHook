@@ -2,6 +2,15 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.19] — 2026-12-21
+
+- **脱壳分类（DEX packer profiles，梆梆专版首发）**:
+  - 新增 `PackerProfiles`：读取已安装 APK（含 split APK）的 `lib/**` 与 `AndroidManifest.xml` 特征，识别 **梆梆（`libDexHelper.so` / `libDexHelper-x86.so` 企业版、`libSecShell.so`/`libsecexe.so` 等；Manifest `com.secneo.apkwrapper`）、360（`libjiagu*`/`libprotectClass.so`）、腾讯乐固（`libshell*.so`/`libtup.so`/`mix.dex` 等）、爱加密（`libexecmain.so`/`ijiami.dat`/`ijiami.ajm`）、娜迦（`libchaosvmp.so`/`libddog.so`/`libfdog.so`/`libedog.so`）**；新增后端方法 `dexDumpProfiles` 返回分类列表与检测证据；`dexDumpRun` 支持 `packer` 参数（`auto|bangcle|360|tencent|ijiami|naga|self`），`auto` 按检测结果解析，未识别时按 `self` 通用策略。
+  - **梆梆专版增强**：`DexDumpScript.build(jobId, packer)` 为 `bangcle` 启用 48 秒总预算（标准扫描 18 秒），提升 `/data/data`、`/data/user` 与 `.vdex`/`.odex` 内存区间优先级；深度搜索在原有 `header_size=0x70` + endian 两个特征外，追加 `dex\n` 损坏魔数扫描（覆盖版本号被改坏、`header_size`/`endian` 被清零的 DEX），放宽字节序校验后交由 `DexHeaderRepair` 修复；新增 `corruptMagicHits` 统计。其他分类暂为基础通用策略并标注后续增强。
+  - `DexParser.DexMethod` 新增 `hasCode`（`code_off != 0`）；`PackerProfiles.analyze` 标记疑似壳 DEX（类名命中 `com.secneo.`/`com.bangcle.`/`com.qihoo.util.`/`com.tencent.stubshell.`/`s.h.e.l.l.`/`com.naga.` 且占比 ≥ 50%）并统计未还原方法（非 native/abstract 且 `code_off == 0`，即抽取/NOP 方法）。采集器、`meta.json` 与批次结果记录 `packer`/`packerLabel`、每个 DEX 的 `shell`/`shellClasses`/`stubMethods`，超限/抽取提示写入消息与软件内日志；`RuntimeManager.dumpDexMemory`/`dexDumpRun` 接入分类参数，梆梆默认超时 65 秒。
+  - `DexDumpPage` 新增“脱壳分类” ChoiceChip 选择（自动识别 / 梆梆 / 360加固 / 腾讯乐固 / 爱加密 / 娜迦 / 自研/其他），展示自动识别结果（如“已识别：梆梆加固企业版（lib/libDexHelper.so）”）与当前策略说明/提示；结果卡新增 `策略`、`损坏魔数命中`、`疑似壳 DEX`、`方法未还原` 标签和抽取/NOP 提示；批次卡显示分类、疑似壳 DEX 与未还原方法数。
+  - 版本升至 `0.2.19`（`pubspec.yaml` 0.2.19+21），MCP 工具数仍为 53。新增 4 个 Kotlin 测试（分类识别/覆盖选择、梆梆脚本损坏魔数与预算、壳 DEX 与抽取方法分析、采集与存储元数据）与 1 个 Flutter 测试（分类选择并传参）；**Kotlin 测试 144 个、Flutter 测试 34 个全部通过**；Node 模拟验证默认与梆梆脚本（损坏版本魔数候选、`corruptMagicHits=1`、`profile=bangcle`）均通过。
+
 ## [0.2.18] — 2026-12-21
 
 - **脱壳增强（针对梆梆企业版等加固壳）**:
@@ -215,3 +224,4 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 [0.2.1]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.1
 [0.2.0]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.0
 [0.2.18]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.18
+[0.2.19]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.19

@@ -771,8 +771,13 @@ class RuntimeManager(
      * receives validated DEX bytes as binary script messages, and returns the
      * deduplicated temp files. The caller persists them via DexDumpStore.
      */
-    fun dumpDexMemory(pkg: String, timeoutMs: Long = 50_000L): DexDumpCollector.DumpResult {
+    fun dumpDexMemory(pkg: String, timeoutMs: Long = 50_000L, packer: String = PackerProfiles.AUTO): DexDumpCollector.DumpResult {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        val resolvedPacker = if (packer.isBlank() || packer == PackerProfiles.AUTO) {
+            PackerProfiles.resolveId(packer, PackerProfiles.detect(PackerProfiles.installedApks(context, pkg)))
+        } else {
+            PackerProfiles.resolveId(packer, null)
+        }
         var rt = runtimes[pkg]
         if (rt == null || rt.sessions.isEmpty()) {
             attach(pkg, "dex-dump")
@@ -787,10 +792,10 @@ class RuntimeManager(
         if (!tempDir.mkdirs()) {
             throw CoreException("DEX_DUMP_FAILED", "无法创建脱壳临时目录")
         }
-        val collector = DexDumpCollector(jobId, pkg, session.pid, tempDir)
+        val collector = DexDumpCollector(jobId, pkg, session.pid, tempDir, packer = resolvedPacker)
         var scriptId = -1L
         try {
-            engine.loadScript(session.sessionId, DexDumpScript.build(jobId), "dex-dump:$jobId") { id ->
+            engine.loadScript(session.sessionId, DexDumpScript.build(jobId, resolvedPacker), "dex-dump:$jobId") { id ->
                 scriptId = id
                 dexDumpCaptures[id] = DexDumpCapture(collector, session.sessionId)
             }
@@ -811,7 +816,7 @@ class RuntimeManager(
         }
         val result = collector.finish()
         engineLog.info(
-            "dex dump $pkg pid=${session.pid}: ok=${result.ok} files=${result.files.size} " +
+            "dex dump $pkg pid=${session.pid} packer=$resolvedPacker: ok=${result.ok} files=${result.files.size} " +
                 "durationMs=${result.durationMs} stats={${DexDumpStore.statsLine(result.stats)}} " +
                 "error=${result.error.take(200)}",
             pkg,

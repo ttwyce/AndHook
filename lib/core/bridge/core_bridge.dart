@@ -50,6 +50,11 @@ List<Map<String, dynamic>> asMapList(dynamic value) {
   return <Map<String, dynamic>>[];
 }
 
+List<String> asStringList(dynamic value) {
+  if (value is List) return value.map((e) => '$e').toList();
+  return const <String>[];
+}
+
 /// Thrown when the native side reports `{ok:false, error:{...}}`.
 class CoreException implements Exception {
   CoreException(this.code, this.message, {this.hint = ''});
