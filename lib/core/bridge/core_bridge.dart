@@ -16,17 +16,25 @@ class PlatformCoreBridge implements CoreBridge {
   static const MethodChannel _method = MethodChannel('andhook/core');
   static const EventChannel _events = EventChannel('andhook/events');
 
+  /// One shared broadcast stream for the whole app. Calling
+  /// `receiveBroadcastStream()` per subscriber overwrites the platform message
+  /// handler for the same channel, so only the last subscriber would get
+  /// events (and cancelling it would kill events for everyone). Sharing one
+  /// stream keeps a single native listen/cancel lifecycle and fans events out
+  /// to every provider/page.
+  static final Stream<Map<String, dynamic>> _sharedEvents =
+      _events.receiveBroadcastStream().map((e) {
+    if (e is Map) return Map<String, dynamic>.from(e);
+    return <String, dynamic>{};
+  });
+
   @override
   Future<dynamic> invoke(String method, [Map<String, dynamic>? args]) {
     return _method.invokeMethod<dynamic>(method, args);
   }
 
   @override
-  Stream<Map<String, dynamic>> get events =>
-      _events.receiveBroadcastStream().map((e) {
-        if (e is Map) return Map<String, dynamic>.from(e);
-        return <String, dynamic>{};
-      });
+  Stream<Map<String, dynamic>> get events => _sharedEvents;
 }
 
 /// Converts a platform reply (Map/List/scalars) to a plain Dart map.

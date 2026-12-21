@@ -14,6 +14,8 @@ class _FakeBridge implements CoreBridge {
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final calls = <String>[];
 
+  void emit(Map<String, dynamic> ev) => _events.add(ev);
+
   @override
   Stream<Map<String, dynamic>> get events => _events.stream;
 
@@ -130,5 +132,28 @@ void main() {
     await tester.tap(find.byType(Switch).last);
     await tester.pumpAndSettle();
     expect(bridge.calls.contains('appSetEnabled'), isTrue);
+  });
+
+  test('PlatformCoreBridge shares one event stream across subscribers', () {
+    final bridge = PlatformCoreBridge();
+    expect(identical(bridge.events, bridge.events), isTrue);
+  });
+
+  testWidgets('HomePage reloads appList when a status event arrives', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const HomePage(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final before = bridge.calls.where((c) => c == 'appList').length;
+    expect(before, 1);
+    bridge.emit({'type': 'status', 'data': <String, dynamic>{}});
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((c) => c == 'appList').length, before + 1);
   });
 }

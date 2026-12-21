@@ -203,6 +203,7 @@ class InstalledApp {
     this.pid = 0,
     this.injected = false,
     this.fuse = false,
+    this.lastError = '',
   });
 
   final String pkg;
@@ -221,6 +222,7 @@ class InstalledApp {
   final int pid;
   final bool injected;
   final bool fuse;
+  final String lastError;
 
   factory InstalledApp.fromJson(Map<String, dynamic> j) => InstalledApp(
         pkg: _s(j['pkg']),
@@ -239,6 +241,7 @@ class InstalledApp {
         pid: j['pid'] is int ? j['pid'] as int : 0,
         injected: j['injected'] == true,
         fuse: j['fuse'] == true,
+        lastError: _s(j['lastError']),
       );
 }
 
