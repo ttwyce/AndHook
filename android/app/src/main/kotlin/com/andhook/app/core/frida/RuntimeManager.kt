@@ -122,11 +122,14 @@ class RuntimeManager(
         val lines = java.util.Collections.synchronizedList(ArrayList<String>())
     }
 
+    private class DexDumpCapture(val collector: DexDumpCollector, val sessionId: Long)
+
     private val runtimes = HashMap<String, AppRuntime>()
     private val scriptIndex = HashMap<Long, ScriptRef>()
     private val sessionIndex = HashMap<Long, String>()
     private val scriptStates = HashMap<String, HashMap<String, ScriptStatusState>>()
     private val testCaptures = ConcurrentHashMap<Long, TestCapture>()
+    private val dexDumpCaptures = ConcurrentHashMap<Long, DexDumpCapture>()
     private val backoffs = HashMap<String, Backoff>()
     private val lastRelaunchAt = HashMap<String, Long>()
     private var lastFrozenLogKey = ""
@@ -149,11 +152,24 @@ class RuntimeManager(
             capture.lines.add(message)
             return
         }
+        val dexCapture = dexDumpCaptures[scriptId]
+        if (dexCapture != null) {
+            dexCapture.collector.onRawMessage(message, data)
+            return
+        }
         post { handleScriptMessage(scriptId, message, data) }
     }
 
     override fun onSessionDetached(sessionId: Long, reason: Int, crashJson: String) {
+        // Wake a dump waiting on the facade executor immediately; the facade itself is blocked there.
+        failDexCaptures(sessionId, "目标进程已断开")
         post { handleSessionDetached(sessionId, reason, crashJson) }
+    }
+
+    private fun failDexCaptures(sessionId: Long, message: String) {
+        for ((sid, cap) in dexDumpCaptures.entries.toList()) {
+            if (cap.sessionId == sessionId && dexDumpCaptures.remove(sid, cap)) cap.collector.fail(message)
+        }
     }
 
     // ---- message routing ---------------------------------------------------
@@ -205,6 +221,7 @@ class RuntimeManager(
 
     @Synchronized
     private fun handleSessionDetached(sessionId: Long, reason: Int, crashJson: String) {
+        failDexCaptures(sessionId, "目标进程已断开")
         val pkg = sessionIndex.remove(sessionId) ?: return
         val rt = runtimes[pkg] ?: return
         val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId } ?: return
@@ -746,6 +763,59 @@ class RuntimeManager(
     @Synchronized
     fun forgetScriptStatus(pkg: String, name: String) {
         scriptStates[pkg]?.remove(name)
+    }
+
+    /**
+     * One-shot in-memory DEX dump: attaches when needed, loads a temporary Frida
+     * scanner script (never persisted to script storage) into the primary session,
+     * receives validated DEX bytes as binary script messages, and returns the
+     * deduplicated temp files. The caller persists them via DexDumpStore.
+     */
+    fun dumpDexMemory(pkg: String, timeoutMs: Long = 45_000L): DexDumpCollector.DumpResult {
+        if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
+        var rt = runtimes[pkg]
+        if (rt == null || rt.sessions.isEmpty()) {
+            attach(pkg, "dex-dump")
+            rt = runtimes[pkg]
+        }
+        val session = rt?.primary
+            ?: throw CoreException("APP_NOT_RUNNING", "$pkg 没有可用的注入会话", "请先启动目标应用，或到详情页点击“重启应用”")
+        val jobId = "d" + java.lang.Long.toString(System.currentTimeMillis(), 36) +
+            java.lang.Integer.toHexString(java.util.concurrent.ThreadLocalRandom.current().nextInt(0x100, 0xFFFF))
+        val tempDir = File(File(context.filesDir, "dex_dump_tmp"), jobId)
+        runCatching { tempDir.deleteRecursively() }
+        if (!tempDir.mkdirs()) {
+            throw CoreException("DEX_DUMP_FAILED", "无法创建脱壳临时目录")
+        }
+        val collector = DexDumpCollector(jobId, pkg, session.pid, tempDir)
+        var scriptId = -1L
+        try {
+            engine.loadScript(session.sessionId, DexDumpScript.build(jobId), "dex-dump:$jobId") { id ->
+                scriptId = id
+                dexDumpCaptures[id] = DexDumpCapture(collector, session.sessionId)
+            }
+            val timeout = timeoutMs.coerceIn(5_000L, 180_000L)
+            val finished = collector.awaitDone(timeout)
+            if (!finished) {
+                collector.fail("扫描超时（${timeout / 1000} 秒），目标内存可能过大，请重试")
+            } else if (collector.error.isBlank() && !collector.doneReceived) {
+                collector.fail("脱壳脚本提前结束")
+            }
+        } catch (t: Throwable) {
+            collector.fail((t as? CoreException)?.message ?: t.message ?: "无法加载脱壳脚本")
+        } finally {
+            if (scriptId >= 0L) {
+                dexDumpCaptures.remove(scriptId)
+                runCatching { engine.destroyScript(scriptId) }
+            }
+        }
+        val result = collector.finish()
+        engineLog.info(
+            "dex dump $pkg pid=${session.pid}: ok=${result.ok} files=${result.files.size} " +
+                "error=${result.error.take(200)}",
+            pkg,
+        )
+        return result
     }
 
     /**

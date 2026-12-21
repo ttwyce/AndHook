@@ -52,6 +52,10 @@ class HookFacade(private val context: Context) {
     val configStore = ConfigStore(File(filesDir, "config"))
     val eventBus = EventBus()
     val engineLog = EngineLog(File(filesDir, "logs"))
+    val dexDumpStore = com.andhook.app.core.frida.DexDumpStore(
+        File(filesDir, "dex_dump"),
+        File(appContext.cacheDir, "dump_export"),
+    )
 
     @Volatile
     var settings: Settings = configStore.loadSettings()
@@ -379,6 +383,23 @@ class HookFacade(private val context: Context) {
         // ---- DEX browser & smali (M9) ---------------------------------------
         "dexFiles" -> dexFiles(a.str("pkg"))
         "dexParse" -> dexParse(a)
+        "dexDumpRun" -> dexDumpRun(a)
+        "dexDumpList" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            dexDumpStore.list(pkg)
+        }
+        "dexDumpParse" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            dexDumpStore.parse(pkg, a.str("batch").trim(), a.str("file").trim(), a.str("query"), a.int("limit", 100))
+        }
+        "dexDumpDelete" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            dexDumpStore.delete(pkg, a.str("batch").trim())
+        }
+        "dexDumpExport" -> dexDumpExport(a)
         "smaliParse" -> smaliParse(a.str("text"))
 
         // ---- MCP control (M5) ----------------------------------------------
@@ -1010,42 +1031,51 @@ class HookFacade(private val context: Context) {
         } catch (t: Throwable) {
             throw CoreException("DEX_PARSE_FAILED", t.message ?: "invalid dex file")
         }
-        val query = a.str("query").trim().lowercase()
-        val limit = a.int("limit", 100).coerceIn(1, 300)
-        val filtered = if (query.isEmpty()) dex.classes else dex.classes.filter {
-            it.javaName.lowercase().contains(query) || it.descriptor.lowercase().contains(query)
+        return mapOf("ok" to true, "pkg" to pkg, "apk" to apk, "file" to file) +
+            com.andhook.app.core.hook.DexView.classesPayload(dex, a.str("query"), a.int("limit", 100))
+    }
+
+    private fun dexDumpRun(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").trim()
+        requirePkg(pkg)
+        engineLog.info("dex dump requested: $pkg")
+        val timeout = if (a.has("timeoutMs")) a.optLong("timeoutMs", 45_000L) else 45_000L
+        val res = runtime.dumpDexMemory(pkg, timeout)
+        val saved = dexDumpStore.saveDump(pkg, res)
+        val count = saved["saved"] as? Int ?: 0
+        engineLog.info("dex dump finished: $pkg saved=$count")
+        return saved
+    }
+
+    private fun dexDumpExport(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").trim()
+        requirePkg(pkg)
+        val zip = dexDumpStore.zipBatch(pkg, a.str("batch").trim())
+        val uri = Uri.parse("content://${appContext.packageName}.logs/dex/${Uri.encode(zip.name)}")
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "AndHook 脱壳 DEX")
+            clipData = ClipData.newUri(appContext.contentResolver, "AndHook dex dump", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val page = filtered.take(limit)
-        val classes = page.map { c ->
-            mapOf(
-                "descriptor" to c.descriptor,
-                "javaName" to c.javaName,
-                "simpleName" to c.simpleName,
-                "packageName" to c.packageName,
-                "superclass" to c.superclass,
-                "accessFlags" to c.accessFlags,
-                "isInterface" to c.isInterface,
-                "methodCount" to c.methods.size,
-                "fieldCount" to c.fields.size,
-                "methods" to c.methods.map { m ->
-                    mapOf("name" to m.name, "descriptor" to m.descriptor, "accessFlags" to m.accessFlags, "static" to ((m.accessFlags and 0x8) != 0))
-                },
-                "fields" to c.fields.map { f ->
-                    mapOf("name" to f.name, "descriptor" to f.descriptor, "accessFlags" to f.accessFlags, "static" to ((f.accessFlags and 0x8) != 0))
-                },
-            )
+        val chooser = Intent.createChooser(share, "导出脱壳 DEX").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val shared = runCatching {
+            appContext.startActivity(chooser)
+            true
+        }.getOrElse {
+            engineLog.warn("dex dump export share failed: ${it.message}")
+            false
         }
         return mapOf(
             "ok" to true,
-            "pkg" to pkg,
-            "apk" to apk,
-            "file" to file,
-            "totalClasses" to dex.classes.size,
-            "totalMethods" to dex.methodCount,
-            "matched" to filtered.size,
-            "returned" to page.size,
-            "truncated" to (filtered.size > page.size),
-            "classes" to classes,
+            "name" to zip.name,
+            "size" to zip.length(),
+            "shared" to shared,
+            "file" to zip.absolutePath,
         )
     }
 

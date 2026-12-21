@@ -15,12 +15,14 @@ class LogShareProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
     private fun fileFor(uri: Uri): File {
-        val name = uri.lastPathSegment ?: throw FileNotFoundException("missing file name")
+        val segments = uri.pathSegments
+        val isDex = segments.size == 2 && segments[0] == "dex"
+        val name = if (isDex) segments[1] else (uri.lastPathSegment ?: throw FileNotFoundException("missing file name"))
         if (name.isEmpty() || name.contains('/') || name.contains("..")) {
             throw FileNotFoundException("invalid file name")
         }
         val ctx = context ?: throw FileNotFoundException("no context")
-        val dir = File(ctx.cacheDir, "diagnostics")
+        val dir = if (isDex) File(ctx.cacheDir, "dump_export") else File(ctx.cacheDir, "diagnostics")
         val file = File(dir, name)
         if (!file.exists() || !file.isFile) throw FileNotFoundException(name)
         return file
@@ -31,7 +33,14 @@ class LogShareProvider : ContentProvider() {
         return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
-    override fun getType(uri: Uri): String = "text/plain"
+    override fun getType(uri: Uri): String {
+        val name = uri.lastPathSegment.orEmpty().lowercase()
+        return when {
+            uri.pathSegments.firstOrNull() == "dex" && name.endsWith(".zip") -> "application/zip"
+            uri.pathSegments.firstOrNull() == "dex" -> "application/octet-stream"
+            else -> "text/plain"
+        }
+    }
 
     override fun query(
         uri: Uri,

@@ -9,6 +9,8 @@ import 'package:andhook/features/home/home_page.dart';
 import 'package:andhook/features/shell/home_shell.dart';
 import 'package:andhook/features/logs/logs_page.dart';
 import 'package:andhook/features/app_detail/app_detail_page.dart';
+import 'package:andhook/features/dex/dex_browser_page.dart';
+import 'package:andhook/features/dex/dex_dump_page.dart';
 import 'package:andhook/features/script_edit/script_edit_page.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -148,6 +150,60 @@ class _FakeBridge implements CoreBridge {
           ],
           'errors': [],
         };
+      case 'dexDumpList':
+        return {
+          'pkg': args?['pkg'],
+          'batches': [
+            {
+              'id': 'b123abc',
+              'pkg': 'com.demo.one',
+              'pid': 4321,
+              'createdAt': 1766300000000,
+              'durationMs': 1200,
+              'totalBytes': 2048,
+              'stats': {'ranges': 12, 'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576},
+              'dexes': [
+                {'file': 'dex_1.dex', 'size': 2048, 'md5': 'abcdef0123456789', 'classes': 2, 'methods': 4, 'address': '0x1000'},
+              ],
+            }
+          ],
+        };
+      case 'dexDumpRun':
+        return {
+          'ok': true,
+          'saved': 1,
+          'batch': {'id': 'b123abc'},
+          'durationMs': 1200,
+          'stats': {'saved': 1, 'duplicates': 2, 'invalidDex': 1, 'truncated': 0, 'scannedBytes': 1048576},
+          'message': '已提取 1 个 DEX',
+        };
+      case 'dexDumpParse':
+        return {
+          'ok': true,
+          'totalClasses': 2,
+          'totalMethods': 4,
+          'matched': 1,
+          'returned': 1,
+          'truncated': false,
+          'classes': [
+            {
+              'javaName': 'com.demo.Test',
+              'descriptor': 'Lcom/demo/Test;',
+              'superclass': 'java.lang.Object',
+              'isInterface': false,
+              'methodCount': 1,
+              'fieldCount': 0,
+              'methods': [
+                {'name': 'add', 'descriptor': '()V', 'accessFlags': 1, 'static': false},
+              ],
+              'fields': [],
+            }
+          ],
+        };
+      case 'dexDumpExport':
+        return {'ok': true, 'name': 'andhook-dump-com.demo.one-b123abc.zip', 'size': 1024, 'shared': true};
+      case 'dexDumpDelete':
+        return {'ok': true, 'deleted': true};
       case 'getEngineLogs':
         return {
           'items': [
@@ -336,8 +392,9 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    // Header shows configured injection timing.
+    // Header shows configured injection timing and the dump entry.
     expect(find.text('延迟 3s'), findsOneWidget);
+    expect(find.text('脱壳'), findsOneWidget);
     expect(find.textContaining('仅进程 com.demo.one:push'), findsOneWidget);
 
     // Scripts tab shows per-script runtime status, PID, last error and counters.
@@ -473,5 +530,66 @@ void main() {
     await tester.pump();
     expect(popCalls, hasLength(1));
     expect(find.text('再按一次返回键退出 AndHook'), findsNothing);
+  });
+
+
+  testWidgets('DexDumpPage lists results, runs dump, exports and deletes', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.binding.setSurfaceSize(const Size(430, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const DexDumpPage(pkg: 'com.demo.one'),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((c) => c == 'dexDumpList').length, 1);
+    expect(find.text('批次 b123abc'), findsOneWidget);
+    expect(find.text('dex_1.dex'), findsOneWidget);
+    expect(find.textContaining('2 类 · 4 方法'), findsOneWidget);
+    expect(find.textContaining('md5 abcdef01'), findsOneWidget);
+
+    await tester.tap(find.text('开始脱壳'));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((c) => c == 'dexDumpRun').length, 1);
+    expect(find.text('本次结果'), findsOneWidget);
+    expect(find.text('保存 1'), findsOneWidget);
+    expect(find.textContaining('超限'), findsNothing);
+
+    await tester.tap(find.text('导出 ZIP'));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((c) => c == 'dexDumpExport').length, 1);
+
+    await tester.tap(find.byTooltip('删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('确定'), findsOneWidget);
+    await tester.tap(find.text('确定'));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((c) => c == 'dexDumpDelete').length, 1);
+  });
+
+  testWidgets('DexBrowserPage dump mode loads and filters dumped DEX classes', (tester) async {
+    final bridge = _FakeBridge();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: MaterialApp(
+        theme: buildAndHookTheme(Brightness.light),
+        home: const DexBrowserPage(initialPkg: 'com.demo.one', dumpBatch: 'b123abc', dumpFile: 'dex_1.dex'),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((c) => c == 'dexFiles').length, 0);
+    expect(bridge.lastArgs['dexDumpParse']?['pkg'], 'com.demo.one');
+    expect(bridge.lastArgs['dexDumpParse']?['batch'], 'b123abc');
+    expect(bridge.lastArgs['dexDumpParse']?['file'], 'dex_1.dex');
+    expect(find.textContaining('内存脱壳 · com.demo.one'), findsOneWidget);
+    expect(find.textContaining('com.demo.Test'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'Test');
+    await tester.tap(find.byIcon(Icons.arrow_forward));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['dexDumpParse']?['query'], 'Test');
   });
 }

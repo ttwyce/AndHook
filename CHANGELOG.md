@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.17] — 2026-12-21
+
+### Added
+
+- **Memory DEX dump (脱壳)**:
+  - New App detail header **脱壳** chip opens `DexDumpPage` (`/app/:pkg/dump`); DEX Browser also gets a toolbar shortcut. One tap **开始脱壳** auto-attaches the running target when needed, loads a temporary Frida scanner script (never saved to script storage) on the primary session, and scans readable `r--`/`rw-` mappings with `Memory.scanSync` for DEX magic `dex\n035`–`041` (skipping `.so`/`.apk`/`.art`/`.vdex`/etc. file mappings and >512 MB ranges; 45 s backend timeout inside the 60 s facade limit; falls back to string-form `Process.enumerateRanges` if the `coalesce:false` specifier is unsupported). Header validation checks endian tag, file/header size and DEX table bounds before extracting; bytes stream back as binary Frida messages (no base64), are md5-deduplicated, parsed with `DexParser`, and capped at 40 DEX / 32 MB each / 96 MB total per run.
+  - New `DexDumpStore` keeps up to 8 recent batches per package (`filesDir/dex_dump/<pkg>/<batch>/meta.json` + `dex_N.dex`); **脱壳结果** lists batches (saved/duplicates/invalid/truncated stats, size, time, PID), lets each dumped DEX open in `DexBrowserPage` dump mode (`dexDumpParse`) for class search and one-tap Hook generation, and supports ZIP export/share (via `LogShareProvider` `/dex/` path) and batch deletion. New backend methods: `dexDumpRun`, `dexDumpList`, `dexDumpParse`, `dexDumpDelete`, `dexDumpExport`; extracted shared `DexView.classesPayload` used by both APK and dump views.
+  - Scope note: best-effort runtime memory dump for standard DEX; hardened packers using native extraction, anti-debug, anti-Frida or compact dex are not guaranteed.
+- Bumped version to `0.2.17` (`pubspec.yaml` 0.2.17+19), MCP tool count remains 53. Added `DexDumpTest` (5 tests: script constants, collector dedupe/validation/error/timeout, store save/list/parse/ZIP/delete/path-traversal) for **138 Kotlin tests total**; added widget tests for `DexDumpPage` and dump-mode `DexBrowserPage` (**32 Flutter tests total**).
+
 ## [0.2.16] — 2026-12-21
 
 ### Added
@@ -176,6 +186,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.17]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.17
 [0.2.16]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.16
 [0.2.15]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.15
 [0.2.14]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.14

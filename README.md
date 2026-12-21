@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.16** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.17** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -28,6 +28,7 @@ Version **v0.2.16** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 - **Script editor checks** — **语法预检** (dependency-free JS scanner for unbalanced brackets / unterminated strings, templates, comments, regex with line & column; save warns on failure with override) and **一键试跑** (temporarily loads unsaved editor code into the live target, attaches first if needed, captures console/send/runtime errors for ~0.7 s and unloads without saving).
 - **Extension catalog** — metadata-driven switches (base64, messageDigest, hmac, cipher, recordToast/Dialog/Signature, guiseSign, filterClipboard, exitConfig, fileMonitor, detectVpn, blockAdb) compiled into the generated JS.
 - **Records** — SQLite ring buffer (per-package cap + global cap), filters (type / keyword / package / marked), cursor paging, detail sheet, JSON/JSONL export, clear.
+- **Memory DEX dump (脱壳)** — App detail **脱壳** entry (also from DEX Browser's app bar): ensures the target is injected, runs a temporary Frida memory scanner (`Process.enumerateRanges` + `Memory.scanSync`) over readable mappings for standard DEX magic (`dex\n035`–`041`), validates the header tables, streams deduplicated DEX bytes back over Frida's binary message channel, parses them with `DexParser`, and stores up to 8 recent batches per app under the app's private dir (max 40 DEX / 96 MB per run, 32 MB per DEX). Dumped DEX files open in the DEX Browser (search classes, one-tap Hook creation) and a batch can be exported/share as a ZIP. Best-effort: covers in-memory standard DEX; hardened packers with native extraction/anti-debug/anti-Frida may still require custom handling.
 - **DEX browser & Smali** — pure-Kotlin `classes*.dex` parser (classes / methods / fields, paging), smali text parser, one-tap "create hook" from a class/method.
 - **Network capture** — built-in OkHttp / HttpURLConnection / URL hook generator, body chunked read (256 KB cap, 500 entries), MCP `net_*` tools.
 - **Settings** — injection source, frida-server host/port, embedded server (start/stop), MCP port/LAN/token/start/stop/rotate, diagnostics, config export/import (merge | replace), device info. Optional features (boot start, MCP server, record helpers, extension switches) are **off by default**; **auto-attach is on by default but only acts on apps you explicitly enable** (and can be turned off globally). Existing installs are migrated once.

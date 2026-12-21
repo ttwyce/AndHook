@@ -6,6 +6,7 @@ import 'core/state/providers.dart';
 import 'core/theme.dart';
 import 'features/app_detail/app_detail_page.dart';
 import 'features/dex/dex_browser_page.dart';
+import 'features/dex/dex_dump_page.dart';
 import 'features/hook_edit/hook_edit_page.dart';
 import 'features/logs/logs_page.dart';
 import 'features/script_edit/script_edit_page.dart';
@@ -46,7 +47,15 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/dex',
-        builder: (c, s) => DexBrowserPage(initialPkg: s.uri.queryParameters['pkg'] ?? ''),
+        builder: (c, s) => DexBrowserPage(
+          initialPkg: s.uri.queryParameters['pkg'] ?? '',
+          dumpBatch: s.uri.queryParameters['batch'] ?? '',
+          dumpFile: s.uri.queryParameters['file'] ?? '',
+        ),
+      ),
+      GoRoute(
+        path: '/app/:pkg/dump',
+        builder: (c, s) => DexDumpPage(pkg: s.pathParameters['pkg'] ?? ''),
       ),
       GoRoute(path: '/smali', builder: (c, s) => const SmaliPage()),
       GoRoute(path: '/logs', builder: (c, s) => const LogsPage()),

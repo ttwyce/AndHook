@@ -7,8 +7,15 @@ import '../../core/state/providers.dart';
 import '../../core/widgets/common.dart';
 
 class DexBrowserPage extends ConsumerStatefulWidget {
-  const DexBrowserPage({super.key, this.initialPkg = ''});
+  const DexBrowserPage({
+    super.key,
+    this.initialPkg = '',
+    this.dumpBatch = '',
+    this.dumpFile = '',
+  });
   final String initialPkg;
+  final String dumpBatch;
+  final String dumpFile;
 
   @override
   ConsumerState<DexBrowserPage> createState() => _DexBrowserPageState();
@@ -27,11 +34,48 @@ class _DexBrowserPageState extends ConsumerState<DexBrowserPage> {
   bool _loading = false;
   String? _error;
 
+  bool get _dumpMode => widget.dumpBatch.isNotEmpty && widget.dumpFile.isNotEmpty;
+
   @override
   void initState() {
     super.initState();
     _pkgCtrl = TextEditingController(text: widget.initialPkg);
-    if (widget.initialPkg.isNotEmpty) _loadFiles(widget.initialPkg);
+    if (_dumpMode) {
+      _loadDumpFile();
+    } else if (widget.initialPkg.isNotEmpty) {
+      _loadFiles(widget.initialPkg);
+    }
+  }
+
+  Future<void> _loadDumpFile() async {
+    if (!_dumpMode) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final r = asMap(await ref.read(bridgeProvider).invoke('dexDumpParse', {
+        'pkg': widget.initialPkg,
+        'batch': widget.dumpBatch,
+        'file': widget.dumpFile,
+        'query': _queryCtrl.text.trim(),
+        'limit': 200,
+      }));
+      if (!mounted) return;
+      setState(() {
+        _classes = asMapList(r['classes']);
+        _totalClasses = r['totalClasses'] is int ? r['totalClasses'] as int : 0;
+        _matched = r['matched'] is int ? r['matched'] as int : _classes.length;
+        _truncated = r['truncated'] == true;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '$e';
+      });
+    }
   }
 
   @override
@@ -72,6 +116,7 @@ class _DexBrowserPageState extends ConsumerState<DexBrowserPage> {
   }
 
   Future<void> _parse() async {
+    if (_dumpMode) return _loadDumpFile();
     if (_apk.isEmpty || _file.isEmpty) return;
     setState(() {
       _loading = true;
@@ -139,28 +184,63 @@ class _DexBrowserPageState extends ConsumerState<DexBrowserPage> {
     final s = ref.watch(stringsProvider);
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: Text(s.dexBrowser)),
-      body: Column(children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-          child: Row(children: [
-            Expanded(
-              child: TextField(
-                controller: _pkgCtrl,
-                decoration: const InputDecoration(
-                  isDense: true,
-                  labelText: '应用包名',
-                  hintText: 'com.example.app',
-                  border: OutlineInputBorder(),
-                ),
-                onSubmitted: (v) => _loadFiles(v),
-              ),
+      appBar: AppBar(
+        title: Text(_dumpMode ? '脱壳 DEX · ${widget.dumpFile}' : s.dexBrowser),
+        actions: [
+          if (!_dumpMode)
+            IconButton(
+              icon: const Icon(Icons.inventory_2_outlined),
+              tooltip: '内存脱壳',
+              onPressed: () {
+                final pkg = _pkgCtrl.text.trim();
+                if (!pkg.contains('.')) {
+                  showSnack(context, '请先填写目标包名');
+                  return;
+                }
+                context.push('/app/${Uri.encodeComponent(pkg)}/dump');
+              },
             ),
-            const SizedBox(width: 8),
-            FilledButton(onPressed: () => _loadFiles(_pkgCtrl.text), child: const Text('加载')),
-          ]),
-        ),
-        if (_apks.isNotEmpty)
+        ],
+      ),
+      body: Column(children: [
+        if (_dumpMode)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: scheme.secondaryContainer.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('内存脱壳 · ${widget.initialPkg}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 2),
+                Text('批次 ${widget.dumpBatch} · ${widget.dumpFile}', style: TextStyle(fontSize: 11, color: scheme.onSecondaryContainer)),
+              ]),
+            ),
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: _pkgCtrl,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    labelText: '应用包名',
+                    hintText: 'com.example.app',
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (v) => _loadFiles(v),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(onPressed: () => _loadFiles(_pkgCtrl.text), child: const Text('加载')),
+            ]),
+          ),
+        if (!_dumpMode && _apks.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Row(children: [
@@ -197,7 +277,7 @@ class _DexBrowserPageState extends ConsumerState<DexBrowserPage> {
               ),
             ]),
           ),
-        if (_apks.isNotEmpty)
+        if (_dumpMode || _apks.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
             child: Row(children: [
@@ -231,8 +311,12 @@ class _DexBrowserPageState extends ConsumerState<DexBrowserPage> {
                   : _classes.isEmpty
                       ? EmptyState(
                           icon: Icons.manage_search,
-                          title: _pkgCtrl.text.isEmpty ? s.t('输入包名以读取 APK 中的 classes*.dex', 'Enter a package to read its DEX files') : s.t('没有匹配的类', 'No matching classes'),
-                          subtitle: '纯 Kotlin DEX 解析器 · 支持方法/字段列表与一键生成 Hook 配置',
+                          title: _dumpMode
+                              ? s.t('没有匹配的类', 'No matching classes')
+                              : (_pkgCtrl.text.isEmpty ? s.t('输入包名以读取 APK 中的 classes*.dex', 'Enter a package to read its DEX files') : s.t('没有匹配的类', 'No matching classes')),
+                          subtitle: _dumpMode
+                              ? '当前筛选条件下没有类，可清空关键字重试'
+                              : '纯 Kotlin DEX 解析器 · 支持方法/字段列表与一键生成 Hook 配置',
                         )
                       : ListView.builder(
                           padding: const EdgeInsets.only(bottom: 32),

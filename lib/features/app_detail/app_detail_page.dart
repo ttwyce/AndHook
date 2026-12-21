@@ -483,6 +483,13 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               onPressed: _action != null ? null : _editInjectTiming,
             ),
+            ActionChip(
+              avatar: const Icon(Icons.inventory_2_outlined, size: 16),
+              label: const Text('脱壳', style: TextStyle(fontSize: 12)),
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              onPressed: () => context.push('/app/${Uri.encodeComponent(pkg)}/dump'),
+            ),
             if (_detail['installed'] != true) Pill(label: s.t('未安装', 'Missing'), color: Colors.orange),
           ]),
           if (fuse && '${rt['fuseReason'] ?? ''}'.isNotEmpty)
