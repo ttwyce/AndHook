@@ -693,7 +693,11 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDet
     if (session == NULL) return JNI_FALSE;
 
     GError *error = NULL;
-    frida_session_detach_sync(session, NULL, &error);
+    GCancellable *cancellable = g_cancellable_new();
+    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
+    frida_session_detach_sync(session, cancellable, &error);
+    ah_call_timeout_stop(timeout);
+    g_object_unref(cancellable);
     if (error != NULL) g_clear_error(&error);
     for (int i = 0; i < script_free_count; i++) {
         if (scripts_to_free[i] != NULL) g_object_unref(scripts_to_free[i]);
@@ -726,12 +730,23 @@ JNIEXPORT jlong JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeCreate
     frida_script_options_set_name(options, name != NULL ? name : "andhook");
 
     GError *error = NULL;
-    FridaScript *script = frida_session_create_script_sync(session, source, options, NULL, &error);
+    GCancellable *cancellable = g_cancellable_new();
+    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 5);
+    FridaScript *script = frida_session_create_script_sync(session, source, options, cancellable, &error);
+    gboolean timed_out = g_cancellable_is_cancelled(cancellable);
+    ah_call_timeout_stop(timeout);
+    g_object_unref(cancellable);
     g_object_unref(options);
     free(source);
     free(name);
     if (script == NULL) {
-        ah_set_error("%s", error != NULL ? error->message : "create_script failed");
+        if (timed_out) {
+            ah_set_error("create_script timed out after 5s%s%s",
+                         (error != NULL && error->message != NULL && error->message[0] != '\0') ? ": " : "",
+                         (error != NULL && error->message != NULL && error->message[0] != '\0') ? error->message : "");
+        } else {
+            ah_set_error("%s", error != NULL ? error->message : "create_script failed");
+        }
         if (error != NULL) g_clear_error(&error);
         return -1;
     }
@@ -767,7 +782,19 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeLoa
         return JNI_FALSE;
     }
     GError *error = NULL;
-    frida_script_load_sync(script, NULL, &error);
+    GCancellable *cancellable = g_cancellable_new();
+    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 5);
+    frida_script_load_sync(script, cancellable, &error);
+    gboolean timed_out = g_cancellable_is_cancelled(cancellable);
+    ah_call_timeout_stop(timeout);
+    g_object_unref(cancellable);
+    if (timed_out) {
+        ah_set_error("script load timed out after 5s%s%s",
+                     (error != NULL && error->message != NULL && error->message[0] != '\0') ? ": " : "",
+                     (error != NULL && error->message != NULL && error->message[0] != '\0') ? error->message : "");
+        if (error != NULL) g_clear_error(&error);
+        return JNI_FALSE;
+    }
     if (error != NULL) {
         ah_set_error("%s", error->message);
         g_clear_error(&error);
@@ -786,7 +813,11 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeUnl
     pthread_mutex_unlock(&g_lock);
     if (script == NULL) return JNI_FALSE;
     GError *error = NULL;
-    frida_script_unload_sync(script, NULL, &error);
+    GCancellable *cancellable = g_cancellable_new();
+    AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
+    frida_script_unload_sync(script, cancellable, &error);
+    ah_call_timeout_stop(timeout);
+    g_object_unref(cancellable);
     if (error != NULL) g_clear_error(&error);
     return JNI_TRUE;
 }
@@ -807,7 +838,11 @@ JNIEXPORT jboolean JNICALL Java_com_andhook_app_core_frida_FridaNative_nativeDes
     pthread_mutex_unlock(&g_lock);
     if (script == NULL) return JNI_FALSE;
     if (!frida_script_is_destroyed(script)) {
-        frida_script_unload_sync(script, NULL, &error);
+        GCancellable *cancellable = g_cancellable_new();
+        AhCallTimeout *timeout = ah_call_timeout_start(cancellable, 3);
+        frida_script_unload_sync(script, cancellable, &error);
+        ah_call_timeout_stop(timeout);
+        g_object_unref(cancellable);
         if (error != NULL) {
             g_clear_error(&error);
             error = NULL;

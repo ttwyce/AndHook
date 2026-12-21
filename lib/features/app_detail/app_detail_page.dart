@@ -39,6 +39,19 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   String _logScriptFilter = '';
   String _logLevelFilter = '';
   String _recordScriptFilter = '';
+  int _tabIndex = 0;
+  int _lastActivityTab = 0;
+  final Set<String> _pendingControls = {};
+
+  bool _coreFetching = false;
+  bool _coreRefetch = false;
+  bool _recordsFetching = false;
+  bool _recordsRefetch = false;
+  bool _logsFetching = false;
+  bool _logsRefetch = false;
+  bool _pendingCore = false;
+  bool _pendingRecords = false;
+  bool _pendingLogs = false;
 
   String get pkg => widget.pkg;
 
@@ -46,16 +59,20 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   void initState() {
     super.initState();
     _tabs = TabController(length: 5, vsync: this);
-    _loadAll();
+    _tabs.addListener(_onTabChanged);
+    _loadCore();
     _sub = ref.read(bridgeProvider).events.listen((ev) {
       final t = ev['type'];
-      if (t == 'status' || t == 'record' || t == 'log' || t == 'detached' || t == 'net') {
-        final evPkg = ev['data'] is Map ? (ev['data'] as Map)['pkg'] : null;
-        if (evPkg != null && evPkg != pkg && t != 'status') return;
-        _debounce?.cancel();
-        _debounce = Timer(const Duration(milliseconds: 600), () {
-          if (mounted) _loadAll(silent: true);
-        });
+      if (t != 'status' && t != 'record' && t != 'log' && t != 'detached' && t != 'net') return;
+      final data = ev['data'];
+      final evPkg = data is Map ? data['pkg'] : null;
+      if (evPkg != null && evPkg != pkg && t != 'status') return;
+      if (t == 'status' || t == 'detached') {
+        _scheduleEventRefresh(core: true, records: _tabs.index == 3, logs: _tabs.index == 4);
+      } else if (t == 'record' || t == 'net') {
+        if (_tabs.index == 3) _scheduleEventRefresh(records: true);
+      } else if (t == 'log') {
+        if (_tabs.index == 4) _scheduleEventRefresh(logs: true);
       }
     });
   }
@@ -64,57 +81,168 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   void dispose() {
     _debounce?.cancel();
     _sub?.cancel();
+    _tabs.removeListener(_onTabChanged);
     _tabs.dispose();
     super.dispose();
   }
 
+  void _onTabChanged() {
+    final idx = _tabs.index;
+    if (idx != _tabIndex && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _tabIndex != idx) setState(() => _tabIndex = idx);
+      });
+    }
+    if (idx == _lastActivityTab) return;
+    _lastActivityTab = idx;
+    if (idx == 3) {
+      _loadRecords();
+    } else if (idx == 4) {
+      _loadLogs();
+    }
+  }
+
+  void _scheduleEventRefresh({bool core = false, bool records = false, bool logs = false}) {
+    if (core) _pendingCore = true;
+    if (records) _pendingRecords = true;
+    if (logs) _pendingLogs = true;
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 600), () {
+      if (!mounted) return;
+      final runCore = _pendingCore;
+      final runRecords = _pendingRecords;
+      final runLogs = _pendingLogs;
+      _pendingCore = false;
+      _pendingRecords = false;
+      _pendingLogs = false;
+      if (runCore) _loadCore(silent: true);
+      if (runRecords) _loadRecords();
+      if (runLogs) _loadLogs();
+    });
+  }
+
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) async {
     try {
-      final r = await ref.read(bridgeProvider).invoke(method, args);
-      ref.read(statusProvider.notifier).refresh();
-      return r;
+      return await ref.read(bridgeProvider).invoke(method, args);
     } catch (e) {
       if (mounted) showSnack(context, '$e');
       return null;
     }
   }
 
-  Future<void> _loadAll({bool silent = false}) async {
+  /// Loads only the data needed to render the header and the first three tabs.
+  /// Records/logs are fetched lazily when their tab is opened.
+  Future<void> _loadCore({bool silent = false}) async {
+    if (_coreFetching) {
+      _coreRefetch = true;
+      return;
+    }
+    _coreFetching = true;
     if (!silent && mounted) setState(() => _loading = true);
-    final bridge = ref.read(bridgeProvider);
     try {
-      final results = await Future.wait([
-        bridge.invoke('appGet', {'pkg': pkg}),
-        bridge.invoke('hookList', {'pkg': pkg}),
-        bridge.invoke('listScripts', {'pkg': pkg}),
-        bridge.invoke('extensionGet', {'pkg': pkg}),
-        bridge.invoke('recordList', {'pkg': pkg, 'limit': 50}),
-        bridge.invoke('logList', {
-          'pkg': pkg,
-          'limit': 100,
-          if (_logScriptFilter.isNotEmpty) 'script': _logScriptFilter,
-          if (_logLevelFilter.isNotEmpty) 'level': _logLevelFilter,
-        }),
-      ]);
-      if (!mounted) return;
-      final ext = asMap(results[3]);
-      setState(() {
-        _detail = asMap(results[0]);
-        _hooks = asMapList(asMap(results[1])['hooks']);
-        _scripts = asMapList(asMap(results[2])['scripts']).map(Script.fromJson).toList();
-        _extValues = Map<String, dynamic>.from(asMap(ext['extensions']));
-        _extCatalog = asMap(ext['catalog']);
-        _records = asMapList(asMap(results[4])['items']).map(Record.fromJson).toList();
-        _logs = asMapList(asMap(results[5])['items']).map(LogLine.fromJson).toList();
-        _loading = false;
-        _error = null;
-      });
+      do {
+        _coreRefetch = false;
+        final bridge = ref.read(bridgeProvider);
+        final results = await Future.wait([
+          bridge.invoke('appGet', {'pkg': pkg}),
+          bridge.invoke('hookList', {'pkg': pkg}),
+          bridge.invoke('listScripts', {'pkg': pkg}),
+          bridge.invoke('extensionGet', {'pkg': pkg}),
+        ]);
+        if (!mounted) return;
+        final ext = asMap(results[3]);
+        final newHooks = asMapList(asMap(results[1])['hooks']);
+        final newScripts = asMapList(asMap(results[2])['scripts']).map(Script.fromJson).toList();
+        final newDetail = asMap(results[0]);
+        final newExt = Map<String, dynamic>.from(asMap(ext['extensions']));
+        // Preserve optimistic values for controls that are still in flight.
+        final pendingHookIds = _pendingControls.where((k) => k.startsWith('hook:')).map((k) => k.substring(5)).toSet();
+        if (pendingHookIds.isNotEmpty) {
+          final oldById = {for (final h in _hooks) '${h['id']}': h};
+          for (var i = 0; i < newHooks.length; i++) {
+            final id = '${newHooks[i]['id']}';
+            if (pendingHookIds.contains(id) && oldById[id] != null) {
+              newHooks[i] = {...newHooks[i], 'enable': oldById[id]!['enable']};
+            }
+          }
+        }
+        final pendingScripts = _pendingControls.where((k) => k.startsWith('script:')).map((k) => k.substring(7)).toSet();
+        if (pendingScripts.isNotEmpty) {
+          final oldByName = {for (final sc in _scripts) sc.name: sc};
+          for (var i = 0; i < newScripts.length; i++) {
+            final pendingSc = oldByName[newScripts[i].name];
+            if (pendingScripts.contains(newScripts[i].name) && pendingSc != null) {
+              newScripts[i] = newScripts[i].copyWith(enabled: pendingSc.enabled);
+            }
+          }
+        }
+        final pendingExt = _pendingControls.where((k) => k.startsWith('ext:')).map((k) => k.substring(4)).toSet();
+        for (final key in pendingExt) {
+          if (_extValues.containsKey(key)) newExt[key] = _extValues[key];
+        }
+        setState(() {
+          _detail = newDetail;
+          _hooks = newHooks;
+          _scripts = newScripts;
+          _extValues = newExt;
+          _extCatalog = asMap(ext['catalog']);
+          _loading = false;
+          _error = null;
+        });
+      } while (_coreRefetch && mounted);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
         _error = '$e';
       });
+    } finally {
+      _coreFetching = false;
+    }
+  }
+
+  Future<void> _loadRecords() async {
+    if (_recordsFetching) {
+      _recordsRefetch = true;
+      return;
+    }
+    _recordsFetching = true;
+    try {
+      do {
+        _recordsRefetch = false;
+        final r = asMap(await ref.read(bridgeProvider).invoke('recordList', {'pkg': pkg, 'limit': 50}));
+        if (!mounted) return;
+        setState(() => _records = asMapList(r['items']).map(Record.fromJson).toList());
+      } while (_recordsRefetch && mounted);
+    } catch (_) {
+      // Keep the previous list on transient failures.
+    } finally {
+      _recordsFetching = false;
+    }
+  }
+
+  Future<void> _loadLogs() async {
+    if (_logsFetching) {
+      _logsRefetch = true;
+      return;
+    }
+    _logsFetching = true;
+    try {
+      do {
+        _logsRefetch = false;
+        final r = asMap(await ref.read(bridgeProvider).invoke('logList', {
+          'pkg': pkg,
+          'limit': 100,
+          if (_logScriptFilter.isNotEmpty) 'script': _logScriptFilter,
+          if (_logLevelFilter.isNotEmpty) 'level': _logLevelFilter,
+        }));
+        if (!mounted) return;
+        setState(() => _logs = asMapList(r['items']).map(LogLine.fromJson).toList());
+      } while (_logsRefetch && mounted);
+    } catch (_) {
+      // Keep the previous list on transient failures.
+    } finally {
+      _logsFetching = false;
     }
   }
 
@@ -146,36 +274,76 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   Future<void> _attach() => _runAction('attach', () async {
         final r = await _invoke('appAttach', {'pkg': pkg});
         if (r != null && mounted) showSnack(context, '已发起注入');
-        await _loadAll(silent: true);
+        await _loadCore(silent: true);
       });
 
   Future<void> _detach() => _runAction('detach', () async {
         await _invoke('appDetach', {'pkg': pkg});
-        await _loadAll(silent: true);
+        await _loadCore(silent: true);
       });
 
   Future<void> _relaunch() => _runAction('relaunch', () async {
         await _invoke('appRelaunch', {'pkg': pkg});
-        await _loadAll(silent: true);
+        await _loadCore(silent: true);
       });
 
   Future<void> _clearFuse() => _runAction('clearFuse', () async {
         await _invoke('appClearFuse', {'pkg': pkg});
-        await _loadAll(silent: true);
+        await _loadCore(silent: true);
       });
 
-  Future<void> _setAutoAttach(bool v) => _runAction('autoAttach', () async {
-        await _invoke('appSetAutoAttach', {'pkg': pkg, 'autoAttach': v});
-        await _loadAll(silent: true);
-      });
+  Future<void> _setAutoAttach(bool v) async {
+    const key = 'autoAttach';
+    if (_pendingControls.contains(key)) return;
+    final old = asMap(_detail['config'])['autoAttach'] != false;
+    setState(() {
+      _pendingControls.add(key);
+      _detail = {
+        ..._detail,
+        'config': {...asMap(_detail['config']), 'autoAttach': v},
+      };
+    });
+    final r = await _invoke('appSetAutoAttach', {'pkg': pkg, 'autoAttach': v});
+    if (!mounted) return;
+    setState(() {
+      _pendingControls.remove(key);
+      if (r == null) {
+        _detail = {
+          ..._detail,
+          'config': {...asMap(_detail['config']), 'autoAttach': old},
+        };
+      }
+    });
+    if (r != null) unawaited(_loadCore(silent: true));
+  }
 
-  Future<void> _setAutoDexDump(bool v) => _runAction('autoDexDump', () async {
-        final r = await _invoke('appSetAutoDexDump', {'pkg': pkg, 'autoDexDump': v});
-        if (r != null && mounted) {
-          showSnack(context, v ? '已开启自动脱壳：注入成功后自动脱壳一次' : '已关闭自动脱壳');
-        }
-        await _loadAll(silent: true);
-      });
+  Future<void> _setAutoDexDump(bool v) async {
+    const key = 'autoDexDump';
+    if (_pendingControls.contains(key)) return;
+    final old = asMap(_detail['config'])['autoDexDump'] == true;
+    setState(() {
+      _pendingControls.add(key);
+      _detail = {
+        ..._detail,
+        'config': {...asMap(_detail['config']), 'autoDexDump': v},
+      };
+    });
+    final r = await _invoke('appSetAutoDexDump', {'pkg': pkg, 'autoDexDump': v});
+    if (!mounted) return;
+    setState(() {
+      _pendingControls.remove(key);
+      if (r == null) {
+        _detail = {
+          ..._detail,
+          'config': {...asMap(_detail['config']), 'autoDexDump': old},
+        };
+      }
+    });
+    if (r != null) {
+      showSnack(context, v ? '已开启自动脱壳：注入成功后自动脱壳一次' : '已关闭自动脱壳');
+      unawaited(_loadCore(silent: true));
+    }
+  }
 
   Future<void> _editInjectTiming() async {
     final cfg = asMap(_detail['config']);
@@ -193,8 +361,20 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
         'delaySec': result.delay,
         'processFilter': result.filter,
       });
-      if (r != null && mounted) showSnack(context, '注入时机已保存');
-      await _loadAll(silent: true);
+      if (r != null && mounted) {
+        setState(() {
+          _detail = {
+            ..._detail,
+            'config': {
+              ...asMap(_detail['config']),
+              'injectDelaySec': result.delay,
+              'processFilter': result.filter,
+            },
+          };
+        });
+        showSnack(context, '注入时机已保存');
+        unawaited(_loadCore(silent: true));
+      }
     });
   }
 
@@ -203,15 +383,36 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   // ---- hook actions ---------------------------------------------------------
 
   Future<void> _toggleHook(Map<String, dynamic> h, bool v) async {
-    await _invoke('hookToggle', {'pkg': pkg, 'id': h['id'], 'enable': v});
-    await _loadAll(silent: true);
+    final id = '${h['id']}';
+    final key = 'hook:$id';
+    if (_pendingControls.contains(key)) return;
+    final oldEnable = h['enable'] == true;
+    setState(() {
+      _pendingControls.add(key);
+      _hooks = [
+        for (final item in _hooks)
+          if ('${item['id']}' == id) {...item, 'enable': v} else item,
+      ];
+    });
+    final r = await _invoke('hookToggle', {'pkg': pkg, 'id': id, 'enable': v});
+    if (!mounted) return;
+    setState(() {
+      _pendingControls.remove(key);
+      if (r == null) {
+        _hooks = [
+          for (final item in _hooks)
+            if ('${item['id']}' == id) {...item, 'enable': oldEnable} else item,
+        ];
+      }
+    });
+    if (r != null) unawaited(_loadCore(silent: true));
   }
 
   Future<void> _deleteHook(Map<String, dynamic> h) async {
     final ok = await confirmDialog(context, '删除 Hook 配置？', message: '${h['className']}#${h['methodName']}', destructive: true);
     if (!ok) return;
-    await _invoke('hookDelete', {'pkg': pkg, 'id': h['id']});
-    await _loadAll(silent: true);
+    final r = await _invoke('hookDelete', {'pkg': pkg, 'id': h['id']});
+    if (r != null) await _loadCore(silent: true);
   }
 
   Future<void> _exportJs() async {
@@ -244,15 +445,33 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   // ---- script actions -------------------------------------------------------
 
   Future<void> _toggleScript(Script s, bool v) async {
+    final key = 'script:${s.name}';
+    if (_pendingControls.contains(key)) return;
+    setState(() {
+      _pendingControls.add(key);
+      _scripts = [
+        for (final item in _scripts)
+          if (item.name == s.name) item.copyWith(enabled: v, loaded: v ? item.loaded : false) else item,
+      ];
+    });
     final r = await _invoke('scriptEnable', {'pkg': pkg, 'name': s.name, 'enabled': v});
-    if (r == null && mounted) showSnack(context, '操作失败');
-    await _loadAll(silent: true);
+    if (!mounted) return;
+    setState(() {
+      _pendingControls.remove(key);
+      if (r == null) {
+        _scripts = [
+          for (final item in _scripts)
+            if (item.name == s.name) item.copyWith(enabled: s.enabled, loaded: s.loaded) else item,
+        ];
+      }
+    });
+    if (r != null) unawaited(_loadCore(silent: true));
   }
 
   Future<void> _reloadScript([String? name]) async {
     await _invoke('scriptReload', {'pkg': pkg, 'name': ?name});
     if (mounted) showSnack(context, name == null ? '已重载全部脚本' : '已重载 $name');
-    await _loadAll(silent: true);
+    await _loadCore(silent: true);
   }
 
   void _openScriptLogs(String name) {
@@ -261,15 +480,16 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
       _logLevelFilter = '';
       _recordScriptFilter = name;
     });
+    final alreadyOnLogs = _tabs.index == 4;
     _tabs.animateTo(4);
-    _loadAll(silent: true);
+    if (alreadyOnLogs) _loadLogs();
   }
 
   Future<void> _deleteScript(Script s) async {
     final ok = await confirmDialog(context, '删除脚本 ${s.name}？', destructive: true);
     if (!ok) return;
-    await _invoke('scriptDelete', {'pkg': pkg, 'name': s.name});
-    await _loadAll(silent: true);
+    final r = await _invoke('scriptDelete', {'pkg': pkg, 'name': s.name});
+    if (r != null) await _loadCore(silent: true);
   }
 
   Future<void> _showGenerated() async {
@@ -301,10 +521,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
       existingNames: _scripts.where((e) => !e.generated).map((e) => e.name).toList(),
       onImported: () async {},
     );
-    if (count > 0) {
-      ref.read(statusProvider.notifier).refresh();
-      if (mounted) await _loadAll(silent: true);
-    }
+    if (count > 0 && mounted) await _loadCore(silent: true);
   }
 
   Future<void> _newScriptFromTemplate() async {
@@ -336,7 +553,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
       'code': '${picked['code'] ?? ''}',
       'enabled': true,
     });
-    if (r2 != null) await _loadAll(silent: true);
+    if (r2 != null) await _loadCore(silent: true);
   }
 
   Future<String?> _askScriptName(String initial) async {
@@ -350,18 +567,53 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
 
   // ---- extension actions ----------------------------------------------------
 
-  Future<void> _toggleExtension(Map<String, dynamic> sw, bool v) async {
+  bool _extEnabled(Map<String, dynamic> sw) {
     final key = '${sw['key']}';
     final current = _extValues[key];
+    if (current is bool) return current;
+    if (current is Map) {
+      if (current.containsKey('enable')) return current['enable'] == true;
+      if (current.containsKey('enabled')) return current['enabled'] == true;
+    }
+    return sw['enabled'] == true;
+  }
+
+  Future<void> _toggleExtension(Map<String, dynamic> sw, bool v) async {
+    final key = '${sw['key']}';
+    final ctrl = 'ext:$key';
+    if (_pendingControls.contains(ctrl)) return;
+    final hadOld = _extValues.containsKey(key);
+    final old = _extValues[key];
+    final current = old;
     Object value;
     if (current is Map) {
       value = {...Map<String, dynamic>.from(current), if (current.containsKey('enable')) 'enable': v else 'enabled': v};
     } else {
       value = v;
     }
+    setState(() {
+      _pendingControls.add(ctrl);
+      _extValues = {..._extValues, key: value};
+    });
     final r = await _invoke('extensionPatch', {'pkg': pkg, 'patch': {key: value}});
-    if (r == null && mounted) showSnack(context, '操作失败');
-    await _loadAll(silent: true);
+    if (!mounted) return;
+    final resp = asMap(r);
+    setState(() {
+      _pendingControls.remove(ctrl);
+      if (r == null) {
+        final restored = Map<String, dynamic>.from(_extValues);
+        if (hadOld) {
+          restored[key] = old;
+        } else {
+          restored.remove(key);
+        }
+        _extValues = restored;
+      } else if (resp['extensions'] is Map) {
+        _extValues = Map<String, dynamic>.from(asMap(resp['extensions']));
+        if (resp['catalog'] is Map) _extCatalog = asMap(resp['catalog']);
+      }
+    });
+    if (r != null) unawaited(_loadCore(silent: true));
   }
 
   Future<void> _editExtensionJson() async {
@@ -390,7 +642,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
       final parsed = jsonDecode(ctrl.text);
       if (parsed is! Map) throw const FormatException('需要 JSON 对象');
       final r = await _invoke('extensionPatch', {'pkg': pkg, 'patch': Map<String, dynamic>.from(parsed)});
-      if (r != null) await _loadAll(silent: true);
+      if (r != null) await _loadCore(silent: true);
     } catch (e) {
       if (mounted) showSnack(context, 'JSON 解析失败: $e');
     }
@@ -406,7 +658,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
         appBar: AppBar(
           title: Row(
             children: [
-              AppIcon(icon: '${_detail['icon'] ?? ''}', label: label, size: 34),
+              AppIcon(icon: '${_detail['icon'] ?? ''}', label: label, size: 34, cacheKey: pkg),
               const SizedBox(width: 8),
               Expanded(
                 child: Column(
@@ -420,7 +672,15 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
             ],
           ),
           actions: [
-            IconButton(icon: const Icon(Icons.refresh), tooltip: s.refresh, onPressed: () => _loadAll(silent: true)),
+            IconButton(
+              icon: const Icon(Icons.refresh),
+              tooltip: s.refresh,
+              onPressed: () {
+                _loadCore(silent: true);
+                if (_tabs.index == 3) _loadRecords();
+                if (_tabs.index == 4) _loadLogs();
+              },
+            ),
           ],
           bottom: TabBar(
             controller: _tabs,
@@ -531,7 +791,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
             ),
             Switch(
               value: cfg['autoDexDump'] == true,
-              onChanged: _action != null ? null : (v) => _setAutoDexDump(v),
+              onChanged: _pendingControls.contains('autoDexDump') ? null : (v) => _setAutoDexDump(v),
             ),
           ]),
           const SizedBox(height: 6),
@@ -566,9 +826,17 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
               ],
               const SizedBox(width: 6),
               OutlinedButton.icon(
-                icon: _actionIcon('autoAttach', Icons.sync),
+                icon: _pendingControls.contains('autoAttach')
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.sync, size: 18),
                 label: Text('自动重挂'),
-                onPressed: _action != null ? null : () => _setAutoAttach(!(cfg['autoAttach'] != false)),
+                onPressed: _action != null || _pendingControls.contains('autoAttach')
+                    ? null
+                    : () => _setAutoAttach(!(cfg['autoAttach'] != false)),
               ),
             ]),
           ),
@@ -625,7 +893,12 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
                           Text('${h['desc']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: scheme.outline)),
                       ]),
                       trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                        Switch(value: h['enable'] == true, onChanged: (v) => _toggleHook(h, v)),
+                        Switch(
+                          value: h['enable'] == true,
+                          onChanged: _pendingControls.contains('hook:${h['id']}')
+                              ? null
+                              : (v) => _toggleHook(h, v),
+                        ),
                         PopupMenuButton<String>(
                           onSelected: (v) {
                             if (v == 'edit') context.push('/app/${Uri.encodeComponent(pkg)}/hook?id=${h['id']}');
@@ -743,7 +1016,9 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
                     trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                       Switch(
                         value: sc.generated ? sc.loaded : sc.enabled,
-                        onChanged: sc.generated ? null : (v) => _toggleScript(sc, v),
+                        onChanged: sc.generated || _pendingControls.contains('script:${sc.name}')
+                            ? null
+                            : (v) => _toggleScript(sc, v),
                       ),
                       PopupMenuButton<String>(
                         onSelected: (v) {
@@ -833,11 +1108,12 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
             ),
           ...switches.where((sw) => sw['group'] == g['id']).map((sw) {
             final supported = sw['supported'] == true;
-            final enabled = sw['enabled'] == true;
+            final enabled = _extEnabled(sw);
+            final pending = _pendingControls.contains('ext:${sw['key']}');
             return SwitchListTile(
               dense: true,
               value: supported ? enabled : false,
-              onChanged: supported ? (v) => _toggleExtension(sw, v) : null,
+              onChanged: supported && !pending ? (v) => _toggleExtension(sw, v) : null,
               title: Row(children: [
                 Flexible(child: Text('${sw['title'] ?? sw['key']}', style: const TextStyle(fontSize: 14))),
                 if (!supported) Padding(padding: const EdgeInsets.only(left: 6), child: Pill(label: s.t('后续支持', 'Planned'), color: scheme.outline)),
@@ -922,7 +1198,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 11),
                     ),
-                    onTap: () => showRecordDetail(context, ref, r, onChanged: () => _loadAll(silent: true)),
+                    onTap: () => showRecordDetail(context, ref, r, onChanged: _loadRecords),
                   );
                 },
               ),
@@ -938,7 +1214,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
       _logScriptFilter = nextScript;
       _logLevelFilter = nextLevel;
     });
-    _loadAll(silent: true);
+    _loadLogs();
   }
 
   Widget _logsTab(BuildContext context, S s) {
@@ -973,7 +1249,8 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
               final ok = await confirmDialog(context, '清空全部脚本日志？', destructive: true);
               if (!ok) return;
               await _invoke('clearLogs', {});
-              await _loadAll(silent: true);
+              await _loadLogs();
+              await _loadCore(silent: true);
             },
           ),
         ]),

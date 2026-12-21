@@ -479,8 +479,8 @@ class ServerManager(
         )
     }
 
-    fun embeddedMap(): Map<String, Any?> {
-        refreshEmbedded()
+    fun embeddedMap(checkAlive: Boolean = true): Map<String, Any?> {
+        if (checkAlive) refreshEmbedded()
         return mapOf(
             "running" to embedded.running,
             "pid" to embedded.pid,

@@ -30,15 +30,29 @@ class _ScriptsPageState extends ConsumerState<ScriptsPage> {
   Future<void> _load() async {
     final bridge = ref.read(bridgeProvider);
     try {
-      final raw = await bridge.invoke('appList', {'includeSystem': false, 'limit': 500});
+      final raw = await bridge.invoke(
+        'appList',
+        {'includeSystem': false, 'limit': 500, 'includeIcons': false, 'configuredOnly': true},
+      );
       final apps = asMapList(asMap(raw)['apps']).map(InstalledApp.fromJson).toList();
       final interesting = apps.where((a) => a.configured || a.enabled || a.scriptCount > 0).toList();
       final scripts = <String, List<Script>>{};
-      for (final a in interesting.take(30)) {
-        try {
-          final r = await bridge.invoke('listScripts', {'pkg': a.pkg});
-          scripts[a.pkg] = asMapList(asMap(r)['scripts']).map(Script.fromJson).toList();
-        } catch (_) {}
+      final targets = interesting.take(30).toList();
+      // The backend read lane has several workers now, so fetch scripts in small
+      // parallel batches instead of serializing 30 round trips.
+      for (var i = 0; i < targets.length; i += 4) {
+        final batch = targets.sublist(i, i + 4 > targets.length ? targets.length : i + 4);
+        final results = await Future.wait(batch.map((a) async {
+          try {
+            final r = await bridge.invoke('listScripts', {'pkg': a.pkg});
+            return MapEntry(a.pkg, asMapList(asMap(r)['scripts']).map(Script.fromJson).toList());
+          } catch (_) {
+            return MapEntry(a.pkg, <Script>[]);
+          }
+        }));
+        for (final e in results) {
+          scripts[e.key] = e.value;
+        }
       }
       if (!mounted) return;
       setState(() {

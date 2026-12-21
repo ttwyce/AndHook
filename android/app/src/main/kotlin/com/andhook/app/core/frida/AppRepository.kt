@@ -31,7 +31,10 @@ class AppRepository(private val context: Context) {
         )
     }
 
+    private val iconCacheLock = Any()
     private val iconCache = object : LruCache<String, String>(512) {}
+    private val installedCacheLock = Any()
+    private val installedCache = HashMap<Boolean, Pair<Long, List<InstalledApp>>>()
 
     @Suppress("DEPRECATION")
     private fun allPackages(): List<android.content.pm.PackageInfo> = try {
@@ -51,7 +54,7 @@ class AppRepository(private val context: Context) {
     /** Renders the app icon to a small PNG (base64) once per package version. */
     private fun iconBase64(pm: PackageManager, pi: android.content.pm.PackageInfo): String {
         val key = "${pi.packageName}@${versionKey(pi)}"
-        iconCache.get(key)?.let { return it }
+        synchronized(iconCacheLock) { iconCache.get(key) }?.let { return it }
         val encoded = runCatching {
             val ai = pi.applicationInfo ?: return@runCatching ""
             val drawable = ai.loadIcon(pm)
@@ -64,11 +67,11 @@ class AppRepository(private val context: Context) {
             bmp.recycle()
             Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
         }.getOrDefault("")
-        iconCache.put(key, encoded)
+        synchronized(iconCacheLock) { iconCache.put(key, encoded) }
         return encoded
     }
 
-    fun listInstalled(includeSystem: Boolean = false, limit: Int = 500): List<InstalledApp> {
+    private fun buildInstalled(includeSystem: Boolean, limit: Int, includeIcons: Boolean): List<InstalledApp> {
         val pm = context.packageManager
         val selfPkg = context.packageName
         val out = ArrayList<InstalledApp>()
@@ -79,11 +82,33 @@ class AppRepository(private val context: Context) {
             val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             if (isSystem && !includeSystem) continue
             val label = runCatching { ai.loadLabel(pm).toString() }.getOrDefault(pkg)
-            out.add(InstalledApp(pkg, label, isSystem, pi.versionName ?: "", ai.uid, iconBase64(pm, pi)))
+            out.add(
+                InstalledApp(
+                    pkg, label, isSystem, pi.versionName ?: "", ai.uid,
+                    if (includeIcons) iconBase64(pm, pi) else "",
+                )
+            )
         }
         return out
             .sortedWith(compareBy({ it.label.lowercase() }, { it.pkg }))
             .take(limit.coerceIn(1, 2000))
+    }
+
+    /**
+     * Lists installed apps. When [includeIcons] is false the result is cached
+     * briefly as lightweight metadata so status-driven UI refreshes do not
+     * enumerate PackageManager or encode PNG icons again.
+     */
+    fun listInstalled(includeSystem: Boolean = false, limit: Int = 500, includeIcons: Boolean = true): List<InstalledApp> {
+        if (includeIcons) return buildInstalled(includeSystem, limit, includeIcons = true)
+        val now = System.currentTimeMillis()
+        val cached = synchronized(installedCacheLock) {
+            installedCache[includeSystem]?.takeIf { now - it.first < INSTALLED_CACHE_TTL_MS }?.second
+        }
+        if (cached != null) return cached.take(limit.coerceIn(1, 2000))
+        val built = buildInstalled(includeSystem, 2000, includeIcons = false)
+        synchronized(installedCacheLock) { installedCache[includeSystem] = now to built }
+        return built.take(limit.coerceIn(1, 2000))
     }
 
     fun iconOf(pkg: String): String = try {
@@ -127,5 +152,6 @@ class AppRepository(private val context: Context) {
 
     companion object {
         private const val ICON_SIZE = 96
+        private const val INSTALLED_CACHE_TTL_MS = 5_000L
     }
 }

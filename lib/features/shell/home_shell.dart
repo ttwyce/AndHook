@@ -25,6 +25,18 @@ class HomeShell extends ConsumerStatefulWidget {
 class _HomeShellState extends ConsumerState<HomeShell> {
   final BackGuard _backGuard = BackGuard(window: const Duration(seconds: 2));
 
+  /// Only build the active tab. The old IndexedStack instantiated all four pages
+  /// at startup, causing duplicate appList/recordList/listScripts requests and
+  /// keeping every page subscribed to status/log events in the background.
+  Widget _buildTab(int index) {
+    return switch (index) {
+      0 => const HomePage(),
+      1 => const RecordsPage(),
+      2 => const ScriptsPage(),
+      _ => const SettingsPage(),
+    };
+  }
+
   @override
   void didUpdateWidget(covariant HomeShell oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -65,7 +77,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final settings = ref.watch(settingsProvider).value;
     // Default to the guard while settings are still loading.
     final guardEnabled = settings?.backGuard ?? true;
-    final pages = const [HomePage(), RecordsPage(), ScriptsPage(), SettingsPage()];
+    final pages = [for (var i = 0; i < 4; i++) i == widget.tab ? _buildTab(i) : const SizedBox.shrink()];
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {

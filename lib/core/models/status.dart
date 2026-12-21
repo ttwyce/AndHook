@@ -224,6 +224,26 @@ class InstalledApp {
   final bool fuse;
   final String lastError;
 
+  InstalledApp copyWith({bool? enabled, bool? injected, int? pid, bool? fuse, String? lastError}) => InstalledApp(
+        pkg: pkg,
+        label: label,
+        icon: icon,
+        versionName: versionName,
+        versionCode: versionCode,
+        targetSdk: targetSdk,
+        firstInstall: firstInstall,
+        system: system,
+        configured: configured,
+        enabled: enabled ?? this.enabled,
+        autoAttach: autoAttach,
+        hookCount: hookCount,
+        scriptCount: scriptCount,
+        pid: pid ?? this.pid,
+        injected: injected ?? this.injected,
+        fuse: fuse ?? this.fuse,
+        lastError: lastError ?? this.lastError,
+      );
+
   factory InstalledApp.fromJson(Map<String, dynamic> j) => InstalledApp(
         pkg: _s(j['pkg']),
         label: _s(j['label']),

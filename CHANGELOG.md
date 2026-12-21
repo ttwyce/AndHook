@@ -2,6 +2,17 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.24] — 2026-12-21
+
+- **性能优化：修复应用列表加载慢、进入应用详情页加载久、开关点击卡住**:
+  - **后端请求分通道（FacadeLanes）**：`HookFacade` 不再把所有请求塞进单一队列。新增写通道（单线程 `andhook-facade`，保持状态变更顺序）、读通道（4 线程 `andhook-read`）与图标通道（单线程 `andhook-icons`），`appList`/`appGet`/`hookList`/`listScripts` 等只读接口以及状态查询不会排在 attach/detach/reload 后面；脚本变更后的全量热重载改到独立的 `andhook-script-reload` 线程并做按包合并，保存脚本/切换开关后立即返回；RuntimeManager 回调与脚本消息改由独立的 `andhook-callbacks` 线程处理，不再占用写队列。
+  - **RuntimeManager 锁与快照**：`runtimes`、`backoffs` 改为 `ConcurrentHashMap`，关键字段 `@Volatile`；新增不可变状态快照（`runtimeSnapshots`/`scriptStatusSnapshots`/`loadedScriptsSnapshots`/`attachedPidsSnapshots`），`appList`/`appGet`/`appPid`/`scriptStatus`/状态事件全部走无锁快照，`appList` 不再逐个应用争抢大锁；`setAppEnabled`/`setAppAutoAttach`/`setAppInjectTiming` 去掉同步阻塞并在内部只保存配置 + 发出状态，关闭应用改为交给 TargetWatcher 异步 detach，开启后由 `requestImmediateAttach` 立即在 watcher 线程 attach；TargetWatcher 基于快照检测会话并在 attach/detach 后刷新状态，避免与 tick 重复操作。
+  - **进程枚举与状态探测**：Android 16 hidepid 下优先读取带 1 秒 TTL 缓存的 root 进程表，失败再回退 root `ps` 与 Frida 枚举；新增 `appUid` 缓存、去同步化 `listProcesses` 与 `enabledAppConfigs`；状态事件推送不再同步执行内置 frida-server 存活探测（`su` 检查只保留在 `getStatus`/显式刷新中），避免持锁跑 root 命令；JNI 的 `nativeCreateScript`/`nativeLoadScript` 增加 5 秒超时、`nativeUnloadScript`/`nativeDestroyScript`/`nativeDetach` 增加 3 秒超时，防止个别目标把工作线程永久卡死。
+  - **应用列表与图标**：`AppRepository.listInstalled(includeIcons=false)` 跳过图标编码并缓存应用元数据（5 秒 TTL / 2000 条全量缓存），图标 `LruCache` 线程安全；桥接 `appList` 新增 `includeIcons`（默认 `true` 兼容旧调用）与 `configuredOnly`（脚本页只取已配置应用，不枚举 PackageManager），新增 `appIcons` 批量接口（最多 80 个包名，走独立图标通道）。首页先按轻量列表秒开渲染，再后台每批 24 个异步补齐图标，已启用应用优先并保持在最上方；MCP `app_list` 同样跳过图标并支持 `onlyConfigured` 直接走 `configuredOnly`。
+  - **Flutter 页面与开关交互**：`HomeShell` 只构建当前 Tab，不再启动时把 4 个页面全部实例化；首页 `appList` 请求单飞合并，开关改为乐观更新（点击即翻转、pending 期间禁用、失败回滚），事件监听 500ms 防抖且后台 Tab 不触发刷新；`AppIcon` 增加按包名复用的解码字节缓存，避免重复 base64 解码；脚本页应用列表批量 4 路并发加载。
+  - **详情页拆分加载**：`_loadCore`（`appGet/hookList/listScripts/extensionGet`）优先加载，记录与日志 Tab 改为首次切入时才加载（单飞合并）；事件按当前 Tab 精准刷新，不再任何事件触发 6 个接口全量重拉；Hook/扩展/脚本/自动挂载/自动脱壳开关全部改为乐观更新 + 单控件 pending 禁用 + 失败回滚，成功后静默对齐核心数据；注入时机、Hook 编辑/删除等写操作后也只刷新核心数据。
+  - 测试：新增 `FacadeLanesTest`（通道隔离、读不被写阻塞、图标独立）与 `test/performance_ui_test.dart`（懒构建 Tab、轻量列表 + 独立图标、刷新合并、乐观开关、configuredOnly、详情页核心优先与活动 Tab 懒加载）；Kotlin **156 个测试全部通过**，Flutter **41 个测试全部通过**，`flutter analyze` 无问题。版本升至 `0.2.24`（`pubspec.yaml` 0.2.24+26），MCP 工具数仍为 53。
+
 ## [0.2.23] — 2026-12-21
 
 - **修复 Android 16 hidepid 下主进程被壳的幽灵进程绕过（Issue #1 复测）**:

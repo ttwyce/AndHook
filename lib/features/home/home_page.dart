@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -26,6 +27,12 @@ class _HomePageState extends ConsumerState<HomePage> {
   bool _showSystem = false;
   Timer? _debounce;
   StreamSubscription<Map<String, dynamic>>? _sub;
+  final Map<String, bool> _pendingToggles = {};
+  final Map<String, String> _icons = {};
+  bool _fetching = false;
+  bool _refetch = false;
+  bool _iconsLoading = false;
+  bool _iconFetchQueued = false;
 
   @override
   void initState() {
@@ -35,7 +42,12 @@ class _HomePageState extends ConsumerState<HomePage> {
       final t = ev['type'];
       if (t == 'status' || t == 'app_changed' || t == 'detached' || t == 'fuse') {
         _debounce?.cancel();
-        _debounce = Timer(const Duration(milliseconds: 500), _load);
+        _debounce = Timer(const Duration(milliseconds: 500), () {
+          if (!mounted) return;
+          // Don't refresh the home list while a pushed detail page is on top.
+          if (ModalRoute.of(context)?.isCurrent == false) return;
+          _load();
+        });
       }
     });
   }
@@ -48,32 +60,105 @@ class _HomePageState extends ConsumerState<HomePage> {
     super.dispose();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool silent = false}) async {
+    if (_fetching) {
+      _refetch = true;
+      return;
+    }
+    _fetching = true;
     try {
-      final raw = await ref.read(bridgeProvider).invoke('appList', {'includeSystem': _showSystem, 'limit': 500});
-      final list = asMapList(asMap(raw)['apps']).map(InstalledApp.fromJson).toList();
-      if (!mounted) return;
-      setState(() {
-        _apps = list;
-        _loading = false;
-        _error = null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = '$e';
-      });
+      do {
+        _refetch = false;
+        try {
+          final raw = await ref.read(bridgeProvider).invoke(
+            'appList',
+            {'includeSystem': _showSystem, 'limit': 500, 'includeIcons': false},
+          );
+          final list = asMapList(asMap(raw)['apps']).map(InstalledApp.fromJson).toList();
+          if (!mounted) return;
+          setState(() {
+            _apps = list;
+            _loading = false;
+            _error = null;
+          });
+          unawaited(_ensureIcons());
+        } catch (e) {
+          if (!mounted) return;
+          if (_apps.isEmpty) {
+            setState(() {
+              _loading = false;
+              _error = '$e';
+            });
+          } else if (!silent) {
+            showSnack(context, '$e');
+          }
+          return;
+        }
+      } while (_refetch && mounted);
+    } finally {
+      _fetching = false;
+    }
+  }
+
+  /// Loads icons after the app list is already visible, in small batches on the
+  /// dedicated backend icon lane. Failures keep the letter fallback.
+  Future<void> _ensureIcons() async {
+    if (_iconsLoading) {
+      _iconFetchQueued = true;
+      return;
+    }
+    _iconsLoading = true;
+    try {
+      do {
+        _iconFetchQueued = false;
+        final ordered = [
+          ..._apps.where((a) => a.enabled),
+          ..._apps.where((a) => !a.enabled),
+        ];
+        final missing = ordered
+            .where((a) => a.icon.isEmpty && !_icons.containsKey(a.pkg))
+            .map((a) => a.pkg)
+            .toSet()
+            .toList();
+        for (var i = 0; i < missing.length; i += 24) {
+          if (!mounted) return;
+          final chunk = missing.sublist(i, math.min(i + 24, missing.length));
+          try {
+            final res = asMap(await ref.read(bridgeProvider).invoke('appIcons', {'pkgs': chunk}));
+            final icons = asMap(res['icons']);
+            if (!mounted) return;
+            setState(() {
+              for (final entry in icons.entries) {
+                final value = entry.value;
+                _icons[entry.key] = value is String ? value : '';
+              }
+            });
+          } catch (_) {
+            return;
+          }
+        }
+      } while (_iconFetchQueued && mounted);
+    } finally {
+      _iconsLoading = false;
     }
   }
 
   Future<void> _toggle(InstalledApp app, bool value) async {
+    if (_pendingToggles.containsKey(app.pkg)) return;
+    setState(() => _pendingToggles[app.pkg] = value);
     try {
       await ref.read(bridgeProvider).invoke('appSetEnabled', {'pkg': app.pkg, 'enabled': value});
-      await ref.read(statusProvider.notifier).refresh();
-      await _load();
+      if (!mounted) return;
+      // The backend emits a status event after saving; keep the switch immediate
+      // and let that single event reconcile pid/injected state.
+      setState(() {
+        _apps = _apps.map((a) => a.pkg == app.pkg ? a.copyWith(enabled: value) : a).toList();
+        _pendingToggles.remove(app.pkg);
+      });
     } catch (e) {
-      if (mounted) showSnack(context, '$e');
+      if (!mounted) return;
+      setState(() => _pendingToggles.remove(app.pkg));
+      showSnack(context, '$e');
     }
   }
 
@@ -332,9 +417,17 @@ class _HomePageState extends ConsumerState<HomePage> {
         itemCount: filtered.length,
         itemBuilder: (ctx, i) {
           final a = filtered[i];
+          final pending = _pendingToggles[a.pkg];
+          final effectiveEnabled = pending ?? a.enabled;
+          final icon = _icons[a.pkg] ?? a.icon;
           return ListTile(
             onTap: () => context.push('/app/${Uri.encodeComponent(a.pkg)}'),
-            leading: AppIcon(icon: a.icon, label: a.label.isNotEmpty ? a.label : a.pkg, size: 42),
+            leading: AppIcon(
+              icon: icon,
+              label: a.label.isNotEmpty ? a.label : a.pkg,
+              size: 42,
+              cacheKey: a.pkg,
+            ),
             title: Row(
               children: [
                 Flexible(child: Text(a.label.isNotEmpty ? a.label : a.pkg, overflow: TextOverflow.ellipsis)),
@@ -369,8 +462,8 @@ class _HomePageState extends ConsumerState<HomePage> {
               ],
             ),
             trailing: Switch(
-              value: a.enabled,
-              onChanged: (v) => _toggle(a, v),
+              value: effectiveEnabled,
+              onChanged: pending != null ? null : (v) => _toggle(a, v),
             ),
           );
         },

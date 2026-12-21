@@ -27,6 +27,9 @@ class _RecordsPageState extends ConsumerState<RecordsPage> {
   String? _error;
   String _type = '';
   Timer? _debounce;
+  StreamSubscription<Map<String, dynamic>>? _sub;
+  bool _fetching = false;
+  bool _refetch = false;
 
   static const _types = ['LOG', 'HOOK', 'EXT_ALGO', 'EXT_CLIP', 'EXT_FILE', 'EXT_EXIT', 'EXT_TOAST', 'EXT_DIALOG', 'NET', 'ERROR'];
 
@@ -37,7 +40,7 @@ class _RecordsPageState extends ConsumerState<RecordsPage> {
     _scroll.addListener(() {
       if (_scroll.position.pixels > _scroll.position.maxScrollExtent - 240) _loadMore();
     });
-    ref.read(bridgeProvider).events.listen((ev) {
+    _sub = ref.read(bridgeProvider).events.listen((ev) {
       final t = ev['type'];
       if (t == 'record' || t == 'status' || t == 'detached') {
         _debounce?.cancel();
@@ -51,6 +54,7 @@ class _RecordsPageState extends ConsumerState<RecordsPage> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _sub?.cancel();
     _scroll.dispose();
     _searchCtrl.dispose();
     super.dispose();
@@ -64,23 +68,33 @@ class _RecordsPageState extends ConsumerState<RecordsPage> {
       };
 
   Future<void> _load({bool silent = false}) async {
+    if (_fetching) {
+      _refetch = true;
+      return;
+    }
+    _fetching = true;
     if (!silent && mounted) setState(() => _loading = true);
     try {
-      final r = asMap(await ref.read(bridgeProvider).invoke('recordList', _args()));
-      if (!mounted) return;
-      setState(() {
-        _items = asMapList(r['items']).map(Record.fromJson).toList();
-        _total = r['total'] is int ? r['total'] as int : _items.length;
-        _hasMore = r['hasMore'] == true;
-        _loading = false;
-        _error = null;
-      });
+      do {
+        _refetch = false;
+        final r = asMap(await ref.read(bridgeProvider).invoke('recordList', _args()));
+        if (!mounted) return;
+        setState(() {
+          _items = asMapList(r['items']).map(Record.fromJson).toList();
+          _total = r['total'] is int ? r['total'] as int : _items.length;
+          _hasMore = r['hasMore'] == true;
+          _loading = false;
+          _error = null;
+        });
+      } while (_refetch && mounted);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
         _error = '$e';
       });
+    } finally {
+      _fetching = false;
     }
   }
 

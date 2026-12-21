@@ -2,7 +2,7 @@
 
 AndHook embeds a local [Model Context Protocol](https://modelcontextprotocol.io) server inside the Kotlin foreground service. Every UI action talks to the same `HookFacade` as the MCP tools, so anything you can do in the app can be automated from an MCP client.
 
-- **Version:** `0.2.23`
+- **Version:** `0.2.24`
 - **Endpoint:** `http://127.0.0.1:18082/mcp` (default; change port / enable LAN in Settings → MCP)
 - **Transport:** streamable HTTP, JSON-RPC 2.0 over `POST /mcp` (stateless; no SSE stream, no `Mcp-Session-Id` required)
 - **Protocol versions:** `2025-03-26` (preferred), compatible with `2025-06-18` and `2024-11-05` (negotiated from `initialize.params.protocolVersion`)
@@ -138,7 +138,7 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 
 | Tool | Description | Key arguments |
 |---|---|---|
-| `app_list` | Installed apps with label, version, configured/enabled/injected state, pid | `query?`, `filter?` (`all`/`configured`/`enabled`/`running`) |
+| `app_list` | Installed apps with label, version, configured/enabled/injected state, pid (icons omitted) | `query?`, `onlyConfigured?`, `limit?` (default 20, max 100), `offset?` |
 | `app_get` | One app's `AppConfig` + runtime state + fuse + scripts | `pkg` |
 | `app_set_enabled` | Master switch; enabling attaches (or waits `injectDelaySec` when configured), disabling detaches & unloads | `pkg`, `enabled` |
 | `app_set_auto_attach` | Auto re-attach on process start/restart | `pkg`, `enabled` |

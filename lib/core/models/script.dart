@@ -44,6 +44,27 @@ class Script {
 
   bool get hasError => lastError.isNotEmpty;
 
+  Script copyWith({bool? enabled, bool? loaded, String? status, List<int>? loadedPids, String? lastError}) => Script(
+        name: name,
+        enabled: enabled ?? this.enabled,
+        size: size,
+        updatedAt: updatedAt,
+        loaded: loaded ?? this.loaded,
+        lastError: lastError ?? this.lastError,
+        generated: generated,
+        status: status ?? this.status,
+        loadedPids: loadedPids ?? this.loadedPids,
+        lastErrorAt: lastErrorAt,
+        lastLoadedAt: lastLoadedAt,
+        lastUnloadedAt: lastUnloadedAt,
+        lastLogAt: lastLogAt,
+        lastLogLevel: lastLogLevel,
+        lastLogMessage: lastLogMessage,
+        logCount: logCount,
+        recordCount: recordCount,
+        lastRecordAt: lastRecordAt,
+      );
+
   factory Script.fromJson(Map<String, dynamic> j) => Script(
         name: j['name'] is String ? j['name'] as String : '',
         enabled: j['enabled'] is bool ? j['enabled'] as bool : true,

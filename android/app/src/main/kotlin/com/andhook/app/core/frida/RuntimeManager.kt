@@ -60,10 +60,10 @@ class RuntimeManager(
 
     class AppRuntime(val pkg: String) {
         val sessions = LinkedHashMap<Int, SessionState>()
-        var mainPid: Int = 0
-        var lastError: String = ""
+        @Volatile var mainPid: Int = 0
+        @Volatile var lastError: String = ""
         /** False when the attached primary PID looks like a packer phantom (no ART), not the zygote child. */
-        var mainArtLikely: Boolean = true
+        @Volatile var mainArtLikely: Boolean = true
 
         val primary: SessionState? get() = sessions[mainPid] ?: sessions.values.firstOrNull()
         val injected: Boolean get() = sessions.isNotEmpty()
@@ -77,7 +77,7 @@ class RuntimeManager(
 
     data class ProcEntry(val pid: Int, val name: String, val uid: Int = -1, val ppid: Int = 0, val threads: Int = 0)
 
-    class Backoff(var failures: Int = 0, var nextAttemptAt: Long = 0L)
+    class Backoff(@Volatile var failures: Int = 0, @Volatile var nextAttemptAt: Long = 0L)
 
     /** Per-script runtime state exposed to the UI (status pill, last error, log/record counters). */
     class ScriptStatusState {
@@ -132,17 +132,24 @@ class RuntimeManager(
 
     private class DexDumpCapture(val collector: DexDumpCollector, val sessionId: Long)
 
-    private val runtimes = HashMap<String, AppRuntime>()
+    private val runtimes = ConcurrentHashMap<String, AppRuntime>()
     private val scriptIndex = HashMap<Long, ScriptRef>()
     private val sessionIndex = HashMap<Long, String>()
     private val scriptStates = HashMap<String, HashMap<String, ScriptStatusState>>()
     private val testCaptures = ConcurrentHashMap<Long, TestCapture>()
     private val dexDumpCaptures = ConcurrentHashMap<Long, DexDumpCapture>()
-    private val backoffs = HashMap<String, Backoff>()
+    private val backoffs = ConcurrentHashMap<String, Backoff>()
     private val lastRelaunchAt = HashMap<String, Long>()
     private var lastFrozenLogKey = ""
-    private var rootProcCacheAt = 0L
-    private var rootProcCache: List<ProcEntry> = emptyList()
+    private val procCacheLock = Any()
+    private val rootProcRefreshLock = Any()
+    @Volatile private var rootProcCacheAt = 0L
+    @Volatile private var rootProcCache: List<ProcEntry> = emptyList()
+    private val uidCache = ConcurrentHashMap<String, Int>()
+    @Volatile private var runtimeSnapshots: Map<String, Map<String, Any?>> = emptyMap()
+    @Volatile private var scriptStatusSnapshots: Map<String, Map<String, Map<String, Any?>>> = emptyMap()
+    @Volatile private var loadedScriptsSnapshots: Map<String, Set<String>> = emptyMap()
+    @Volatile private var attachedPidsSnapshots: Map<String, Set<Int>> = emptyMap()
 
     /** Optional hook for network capture (M9): (pkg, pid, script, payload). */
     @Volatile
@@ -227,6 +234,7 @@ class RuntimeManager(
         parsed.net?.let { net ->
             netSink?.invoke(ref.pkg, ref.pid, ref.name, net)
         }
+        publishStateSnapshots()
     }
 
     @Synchronized
@@ -277,7 +285,7 @@ class RuntimeManager(
                 else -> reasonName
             }
         }
-        onStatusChanged()
+        notifyChanged()
     }
 
     // ---- attach / detach ---------------------------------------------------
@@ -311,7 +319,7 @@ class RuntimeManager(
         val pids = if (onlyPids != null) matched.filter { it in onlyPids } else matched
         if (pids.isEmpty()) return runtimeMap(pkg)
         val preferredPid = if (primaryPid in pids) primaryPid else pids.first()
-        val rt = runtimes.getOrPut(pkg) { AppRuntime(pkg) }
+        val rt = runtimes.computeIfAbsent(pkg) { AppRuntime(pkg) }
         var lastError: String? = null
         var newSessions = 0
         var frozenSkipped = 0
@@ -417,7 +425,7 @@ class RuntimeManager(
             rt.lastError = msg
             // Publish the failure so the home list can leave the "等待进程" state
             // and show lastError / fuse instead of staying stale until manual refresh.
-            onStatusChanged()
+            notifyChanged()
             if (frozenOnly) {
                 // Keep retrying quickly so opening the app from launcher injects within ~2s.
                 scheduleFrozenBackoff(pkg)
@@ -429,7 +437,7 @@ class RuntimeManager(
             }
             throw CoreException("ATTACH_FAILED", msg, attachHint(msg))
         }
-        onStatusChanged()
+        notifyChanged()
         return runtimeMap(pkg)
     }
 
@@ -441,7 +449,7 @@ class RuntimeManager(
         backoffs.remove(pkg)
         lastFrozenLogKey = ""
         engineLog.info("detached $pkg ($reason)", pkg)
-        onStatusChanged()
+        notifyChanged()
         return mapOf("ok" to true, "pkg" to pkg, "detached" to true)
     }
 
@@ -457,7 +465,19 @@ class RuntimeManager(
             mapOf("pkg" to pkg, "pid" to session.pid, "reason" to REASON_PROCESS_TERMINATED, "reasonName" to "process_gone", "crash" to ""),
         )
         if (rt.sessions.isEmpty()) rt.lastError = "目标进程已退出"
-        onStatusChanged()
+        notifyChanged()
+    }
+
+    /** Watcher callback: prunes all sessions whose pids are no longer alive. */
+    @Synchronized
+    fun pruneDeadSessions(alivePids: Set<Int>, nowMs: Long) {
+        for (rt in runtimes.values.toList()) {
+            for (s in rt.sessions.values.toList()) {
+                if (shouldPruneSession(s.createdAt, nowMs, s.pid, alivePids)) {
+                    pruneDeadSession(rt.pkg, s.sessionId, "pid ${s.pid} gone")
+                }
+            }
+        }
     }
 
     /** Called after the frida-server connection is re-established: old sessions are gone. */
@@ -482,6 +502,7 @@ class RuntimeManager(
         sessionIndex.clear()
         scriptIndex.clear()
         backoffs.clear()
+        publishStateSnapshots()
     }
 
     private fun cleanupSession(rt: AppRuntime, sessionId: Long, detachNative: Boolean) {
@@ -587,7 +608,7 @@ class RuntimeManager(
             total += expected
         }
         engineLog.info("hot reload $pkg: scripts=${names?.joinToString(",") ?: "*"} failures=$failures", pkg)
-        onStatusChanged()
+        notifyChanged()
         return mapOf(
             "ok" to true, "pkg" to pkg, "reloaded" to (total - failures),
             "failures" to failures, "attached" to true,
@@ -607,7 +628,7 @@ class RuntimeManager(
                 stateOf(pkg, name).loadedPids.remove(session.pid)
             }
         }
-        onStatusChanged()
+        notifyChanged()
     }
 
     /** Removes a script (e.g. deleted/renamed away) from every live session without reloading others. */
@@ -623,7 +644,7 @@ class RuntimeManager(
         }
         stateOf(pkg, name).lastError = ""
         stateOf(pkg, name).lastErrorAt = 0L
-        onStatusChanged()
+        notifyChanged()
     }
 
     // ---- relaunch -----------------------------------------------------------
@@ -683,7 +704,7 @@ class RuntimeManager(
 
     /** Attaches and loads scripts into a suspended spawned process, then resumes it. */
     private fun injectSpawnedAndResume(pkg: String, deviceId: Long, pid: Int): Map<String, Any?> {
-        val rt = runtimes.getOrPut(pkg) { AppRuntime(pkg) }
+        val rt = runtimes.computeIfAbsent(pkg) { AppRuntime(pkg) }
         rt.lastError = ""
         var sid = -1L
         var error: String? = null
@@ -712,7 +733,7 @@ class RuntimeManager(
             rt.lastError = error
             engineLog.error("spawn attach $pkg pid=$pid failed: $error", pkg)
             fuse.recordFailure(pkg, error, System.currentTimeMillis())
-            onStatusChanged()
+            notifyChanged()
             throw CoreException("ATTACH_FAILED", error, attachHint(error))
         }
         fuse.recordSuccess(pkg)
@@ -723,7 +744,7 @@ class RuntimeManager(
             pkg,
         )
         runCatching { onInjectSuccess(pkg, pid, rt.scriptCount, "spawn") }
-        onStatusChanged()
+        notifyChanged()
         return mapOf("ok" to true, "pkg" to pkg, "pid" to pid, "spawn" to true)
     }
 
@@ -750,20 +771,20 @@ class RuntimeManager(
 
     // ---- per-app config toggles ---------------------------------------------
 
-    @Synchronized
+    /**
+     * Config-only toggle, intentionally lock-free so a long native attach or
+     * script reload cannot stall the UI switch. HookFacade schedules the actual
+     * attach/detach on the watcher worker and emits status when it completes.
+     */
     fun setAppEnabled(pkg: String, enabled: Boolean, label: String = ""): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg, label)
         val next = prev.copy(enabled = enabled, appName = prev.appName.ifBlank { label.ifBlank { pkg } })
         configStore.saveAppConfig(next)
-        if (!enabled) {
-            detach(pkg, "disabled")
-        } else {
-            backoffs.remove(pkg)
-        }
+        if (enabled) backoffs.remove(pkg)
         engineLog.info("app $pkg enabled=$enabled")
         onStatusChanged()
-        return runtimeMap(pkg)
+        return snapshotMap(pkg)
     }
 
     private fun newAppConfig(pkg: String, label: String = ""): AppConfig = AppConfig(
@@ -772,7 +793,6 @@ class RuntimeManager(
         autoDexDump = settingsProvider().autoDexDumpDefault,
     )
 
-    @Synchronized
     fun setAppAutoDexDump(pkg: String, enabled: Boolean): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg)
@@ -780,10 +800,9 @@ class RuntimeManager(
         configStore.saveAppConfig(next)
         engineLog.info("auto dex dump for $pkg: enabled=$enabled")
         onStatusChanged()
-        return runtimeMap(pkg) + ("config" to next.toJson().toMap())
+        return snapshotMap(pkg) + ("config" to next.toJson().toMap())
     }
 
-    @Synchronized
     fun setAppAutoAttach(pkg: String, autoAttach: Boolean, autoAttachSubprocess: Boolean? = null): Map<String, Any?> {
         val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg)
         val next = prev.copy(
@@ -792,7 +811,7 @@ class RuntimeManager(
         )
         configStore.saveAppConfig(next)
         onStatusChanged()
-        return runtimeMap(pkg)
+        return snapshotMap(pkg)
     }
 
     @Synchronized
@@ -801,11 +820,10 @@ class RuntimeManager(
         runtimes[pkg]?.lastError = ""
         backoffs.remove(pkg)
         engineLog.info("fuse cleared for $pkg")
-        onStatusChanged()
+        notifyChanged()
         return runtimeMap(pkg)
     }
 
-    @Synchronized
     fun setAppInjectTiming(pkg: String, delaySec: Int, processFilter: String): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         val prev = configStore.getAppConfig(pkg) ?: newAppConfig(pkg)
@@ -819,7 +837,7 @@ class RuntimeManager(
             "inject timing for $pkg: delay=${next.injectDelaySec}s, filter=${next.processFilter.ifBlank { "(default)" }}"
         )
         onStatusChanged()
-        return runtimeMap(pkg) + ("config" to next.toJson().toMap())
+        return snapshotMap(pkg) + ("config" to next.toJson().toMap())
     }
 
     // ---- per-script runtime status / test run --------------------------------
@@ -837,6 +855,7 @@ class RuntimeManager(
     @Synchronized
     fun forgetScriptStatus(pkg: String, name: String) {
         scriptStates[pkg]?.remove(name)
+        publishStateSnapshots()
     }
 
     /**
@@ -1147,36 +1166,7 @@ class RuntimeManager(
 
     // ---- read side ------------------------------------------------------------
 
-    @Synchronized
-    fun getRuntime(pkg: String): AppRuntime? = runtimes[pkg]
-
-    @Synchronized
-    fun enabledAppConfigs(): List<AppConfig> = configStore.listAppConfigs().filter { it.enabled }
-
-    @Synchronized
-    fun resetBackoff(pkg: String) {
-        backoffs.remove(pkg)
-    }
-
-    @Synchronized
-    fun backoffState(pkg: String): Backoff = backoffs[pkg] ?: Backoff()
-
-    private fun scheduleBackoff(pkg: String) {
-        val b = backoffs.getOrPut(pkg) { Backoff() }
-        b.failures += 1
-        val delays = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
-        val delay = delays[(b.failures - 1).coerceIn(0, delays.size - 1)]
-        b.nextAttemptAt = System.currentTimeMillis() + delay
-    }
-
-    /** Frozen apps are expected to recover quickly once the user brings them to foreground. */
-    private fun scheduleFrozenBackoff(pkg: String) {
-        val b = backoffs.getOrPut(pkg) { Backoff() }
-        b.nextAttemptAt = System.currentTimeMillis() + 2_000L
-    }
-
-    @Synchronized
-    fun runtimeMap(pkg: String): Map<String, Any?> {
+    private fun buildRuntimeMap(pkg: String): Map<String, Any?> {
         val rt = runtimes[pkg]
         val fs = fuse.state(pkg)
         return mapOf(
@@ -1195,6 +1185,102 @@ class RuntimeManager(
         )
     }
 
+    private fun emptyRuntimeMap(pkg: String): Map<String, Any?> = mapOf(
+        "pkg" to pkg,
+        "pid" to 0,
+        "injected" to false,
+        "scriptCount" to 0,
+        "loadedScripts" to emptyList<String>(),
+        "fuse" to false,
+        "fuseReason" to "",
+        "lastError" to "",
+        "mainArtLikely" to true,
+        "sessions" to emptyList<Any>(),
+    )
+
+    /**
+     * Rebuilds immutable read snapshots while the caller holds the lifecycle monitor.
+     * UI/status reads use these snapshots so they never block behind a native attach
+     * or a 600ms watcher process scan.
+     */
+    private fun publishStateSnapshots() {
+        val rtMap = LinkedHashMap<String, Map<String, Any?>>()
+        val pkgs = LinkedHashSet<String>()
+        pkgs.addAll(runtimes.keys)
+        for ((pkg, st) in fuse.snapshot()) if (st.fused) pkgs.add(pkg)
+        for (pkg in pkgs) rtMap[pkg] = buildRuntimeMap(pkg)
+        val scriptMap = HashMap<String, Map<String, Map<String, Any?>>>()
+        for ((pkg, states) in scriptStates) {
+            scriptMap[pkg] = states.mapValues { it.value.snapshot() }
+        }
+        val loadedMap = HashMap<String, Set<String>>()
+        val pidsMap = HashMap<String, Set<Int>>()
+        for ((pkg, rt) in runtimes) {
+            loadedMap[pkg] = rt.sessions.values.flatMap { it.scripts.keys }.toSet()
+            pidsMap[pkg] = rt.sessions.keys.toSet()
+        }
+        runtimeSnapshots = rtMap
+        scriptStatusSnapshots = scriptMap
+        loadedScriptsSnapshots = loadedMap
+        attachedPidsSnapshots = pidsMap
+    }
+
+    private fun notifyChanged() {
+        publishStateSnapshots()
+        onStatusChanged()
+    }
+
+    /** Non-blocking runtime state for list/detail UI rows. */
+    fun snapshotMap(pkg: String): Map<String, Any?> = runtimeSnapshots[pkg] ?: emptyRuntimeMap(pkg)
+
+    /** Non-blocking runtime list for status polling; includes enabled apps with no session yet. */
+    fun runtimesSnapshot(): List<Map<String, Any?>> {
+        val out = LinkedHashMap<String, Map<String, Any?>>()
+        runtimeSnapshots.forEach { (pkg, map) -> out[pkg] = map }
+        for (cfg in configStore.listAppConfigs()) {
+            if (cfg.enabled && !out.containsKey(cfg.pkg)) out[cfg.pkg] = snapshotMap(cfg.pkg)
+        }
+        return out.values.toList()
+    }
+
+    fun scriptStatusSnapshot(pkg: String, name: String): Map<String, Any?> =
+        scriptStatusSnapshots[pkg]?.get(name) ?: ScriptStatusState().snapshot()
+
+    fun scriptStatusesSnapshot(pkg: String): Map<String, Map<String, Any?>> =
+        scriptStatusSnapshots[pkg] ?: emptyMap()
+
+    fun loadedScriptNamesSnapshot(pkg: String): Set<String> = loadedScriptsSnapshots[pkg] ?: emptySet()
+
+    fun sessionPidsSnapshot(pkg: String): Set<Int> = attachedPidsSnapshots[pkg] ?: emptySet()
+
+    @Synchronized
+    fun getRuntime(pkg: String): AppRuntime? = runtimes[pkg]
+
+    fun enabledAppConfigs(): List<AppConfig> = configStore.listAppConfigs().filter { it.enabled }
+
+    fun resetBackoff(pkg: String) {
+        backoffs.remove(pkg)
+    }
+
+    fun backoffState(pkg: String): Backoff = backoffs[pkg] ?: Backoff()
+
+    private fun scheduleBackoff(pkg: String) {
+        val b = backoffs.computeIfAbsent(pkg) { Backoff() }
+        b.failures += 1
+        val delays = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
+        val delay = delays[(b.failures - 1).coerceIn(0, delays.size - 1)]
+        b.nextAttemptAt = System.currentTimeMillis() + delay
+    }
+
+    /** Frozen apps are expected to recover quickly once the user brings them to foreground. */
+    private fun scheduleFrozenBackoff(pkg: String) {
+        val b = backoffs.computeIfAbsent(pkg) { Backoff() }
+        b.nextAttemptAt = System.currentTimeMillis() + 2_000L
+    }
+
+    @Synchronized
+    fun runtimeMap(pkg: String): Map<String, Any?> = buildRuntimeMap(pkg)
+
     @Synchronized
     fun sessionPids(pkg: String): Set<Int> = runtimes[pkg]?.sessions?.keys?.toSet() ?: emptySet()
 
@@ -1212,7 +1298,6 @@ class RuntimeManager(
 
     // ---- process discovery ------------------------------------------------------
 
-    @Synchronized
     fun listProcesses(): List<ProcEntry> {
         val fromProc = readProcProcesses()
         // On older Android versions /proc is readable and gives exact cmdline+metadata.
@@ -1220,6 +1305,11 @@ class RuntimeManager(
         // processes with PPid metadata before trusting /proc as the full table.
         val readableOthers = fromProc.count { it.pid != android.os.Process.myPid() && it.ppid > 0 }
         if (readableOthers >= 5) return fromProc
+        // Fast path for hidepid devices: once the root table is warm, do not pay for
+        // a Frida enumerateProcesses RPC on every 600ms watcher tick.
+        cachedRootProcesses()?.let { return it }
+        val fromRoot = listProcessesViaRoot()
+        if (fromRoot.isNotEmpty()) return fromRoot
         val info = server.serverInfo
         if (info.connected && info.deviceId >= 0) {
             val fromFrida = runCatching {
@@ -1228,20 +1318,8 @@ class RuntimeManager(
                     ProcEntry(it.pid, it.name, meta.first, meta.second, meta.third)
                 }
             }.getOrNull()
-            if (!fromFrida.isNullOrEmpty()) {
-                // Android 16 hidepid hides other processes' /proc metadata from our uid.
-                // Without UID/PPID, Frida's label-only process names cannot distinguish
-                // the real main process ("China Mobile") from a same-named phantom fork.
-                val withMeta = fromFrida.count { it.uid > 0 && it.ppid > 0 }
-                if (withMeta < (fromFrida.size + 1) / 2) {
-                    val fromRoot = listProcessesViaRoot()
-                    if (fromRoot.isNotEmpty()) return fromRoot
-                }
-                return fromFrida
-            }
+            if (!fromFrida.isNullOrEmpty()) return fromFrida
         }
-        val fromRoot = listProcessesViaRoot()
-        if (fromRoot.isNotEmpty()) return fromRoot
         return fromProc
     }
 
@@ -1289,24 +1367,36 @@ class RuntimeManager(
      * Root process table for Android 16 where an app uid cannot read other pids'
      * /proc metadata. Cached briefly so the 600ms watcher does not spawn su every tick.
      */
-    private fun listProcessesViaRoot(): List<ProcEntry> {
+    private fun cachedRootProcesses(): List<ProcEntry>? {
         val now = System.currentTimeMillis()
-        if (rootProcCacheAt > 0 && now - rootProcCacheAt < 1_000L) return rootProcCache
+        return if (rootProcCacheAt > 0 && now - rootProcCacheAt < 1_000L && rootProcCache.isNotEmpty()) rootProcCache else null
+    }
+
+    /**
+     * Root process table for Android 16 where an app uid cannot read other pids'
+     * /proc metadata. Cached briefly so the 600ms watcher does not spawn su every tick.
+     * Intentionally does not take the RuntimeManager lifecycle monitor.
+     */
+    private fun listProcessesViaRoot(): List<ProcEntry> {
+        cachedRootProcesses()?.let { return it }
         if (!su.isRootAvailable()) return emptyList()
-        var out = emptyList<ProcEntry>()
-        val full = runCatching { su.run(RootCommands.listProcesses(), timeoutSec = 4) }.getOrNull()
-        if (full?.ok == true) out = parseProcTable(full.output)
-        if (out.isEmpty()) {
-            val byName = runCatching { su.run(RootCommands.listProcessesByName(), timeoutSec = 4) }.getOrNull()
-            if (byName?.ok == true) out = parseProcTable(byName.output)
+        synchronized(rootProcRefreshLock) {
+            cachedRootProcesses()?.let { return it }
+            var out = emptyList<ProcEntry>()
+            val full = runCatching { su.run(RootCommands.listProcesses(), timeoutSec = 4) }.getOrNull()
+            if (full?.ok == true) out = parseProcTable(full.output)
+            if (out.isEmpty()) {
+                val byName = runCatching { su.run(RootCommands.listProcessesByName(), timeoutSec = 4) }.getOrNull()
+                if (byName?.ok == true) out = parseProcTable(byName.output)
+            }
+            if (out.isEmpty()) {
+                val dflt = runCatching { su.run(RootCommands.listProcessesDefault(), timeoutSec = 4) }.getOrNull()
+                if (dflt?.ok == true) out = parseDefaultProcTable(dflt.output)
+            }
+            rootProcCacheAt = System.currentTimeMillis()
+            rootProcCache = out
+            return out
         }
-        if (out.isEmpty()) {
-            val dflt = runCatching { su.run(RootCommands.listProcessesDefault(), timeoutSec = 4) }.getOrNull()
-            if (dflt?.ok == true) out = parseDefaultProcTable(dflt.output)
-        }
-        rootProcCacheAt = now
-        rootProcCache = out
-        return out
     }
 
     private fun readProcProcesses(): List<ProcEntry> {
@@ -1342,9 +1432,9 @@ class RuntimeManager(
     }
 
     /** Application UID for [pkg] (used to match processes that renamed their argv[0]). */
-    fun appUid(pkg: String): Int = runCatching {
+    fun appUid(pkg: String): Int = uidCache[pkg] ?: runCatching {
         context.packageManager.getApplicationInfo(pkg, 0).uid
-    }.getOrDefault(-1)
+    }.getOrDefault(-1).also { if (it > 0) uidCache[pkg] = it }
 
     private fun targetLabel(pkg: String): String {
         configStore.getAppConfig(pkg)?.appName?.takeIf { it.isNotBlank() }?.let { return it }

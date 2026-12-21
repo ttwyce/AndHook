@@ -90,10 +90,17 @@ class McpTools(
             put("limit", integer("分页大小（默认 20，最大 100）", 1, 100))
             put("offset", integer("分页偏移（默认 0）", 0, 1_000_000))
         })) { a ->
-            @Suppress("UNCHECKED_CAST")
-            val all = ((call("appList", JSONObject().put("includeSystem", false).put("limit", 2000)) as Map<*, *>)["apps"] as? List<Map<String, Any?>>) ?: emptyList()
             val query = a.optString("query", "").trim().lowercase()
             val onlyConfigured = a.optBoolean("onlyConfigured", false)
+            @Suppress("UNCHECKED_CAST")
+            val all = ((call(
+                "appList",
+                JSONObject()
+                    .put("includeSystem", false)
+                    .put("limit", 2000)
+                    .put("includeIcons", false)
+                    .put("configuredOnly", onlyConfigured),
+            ) as Map<*, *>)["apps"] as? List<Map<String, Any?>>) ?: emptyList()
             val limit = a.optInt("limit", 20).coerceIn(1, 100)
             val offset = a.optInt("offset", 0).coerceAtLeast(0)
             val filtered = all.filter { app ->

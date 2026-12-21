@@ -12,11 +12,15 @@ class AppIcon extends StatelessWidget {
     required this.icon,
     required this.label,
     this.size = 40,
+    this.cacheKey,
   });
 
   final String icon;
   final String label;
   final double size;
+  final String? cacheKey;
+
+  static final Map<String, _DecodedIcon> _decodedCache = {};
 
   @override
   Widget build(BuildContext context) {
@@ -41,7 +45,16 @@ class AppIcon extends StatelessWidget {
     );
     if (icon.isEmpty) return fallback;
     try {
-      final bytes = base64Decode(icon);
+      final key = cacheKey ?? '$label:${icon.length}';
+      final cached = _decodedCache[key];
+      final Uint8List bytes;
+      if (cached != null && cached.source == icon) {
+        bytes = cached.bytes;
+      } else {
+        bytes = base64Decode(icon);
+        if (_decodedCache.length > 256) _decodedCache.clear();
+        _decodedCache[key] = _DecodedIcon(icon, bytes);
+      }
       return ClipRRect(
         borderRadius: BorderRadius.circular(size * 0.24),
         child: Image.memory(
@@ -57,6 +70,12 @@ class AppIcon extends StatelessWidget {
       return fallback;
     }
   }
+}
+
+class _DecodedIcon {
+  const _DecodedIcon(this.source, this.bytes);
+  final String source;
+  final Uint8List bytes;
 }
 
 class EmptyState extends StatelessWidget {

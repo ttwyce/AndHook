@@ -189,6 +189,31 @@ class TargetWatcher(
         }
     }
 
+    /**
+     * Schedules an immediate attach attempt off the UI request thread so the
+     * app switch returns without waiting for native attach / multi-pid retries.
+     */
+    fun requestImmediateAttach(pkg: String) {
+        post {
+            if (runtime.enabledAppConfigs().none { it.pkg == pkg }) return@post
+            try {
+                runtime.attach(pkg, "enabled")
+            } catch (t: Throwable) {
+                val ce = t as? CoreException
+                if (ce?.code == "APP_NOT_RUNNING") return@post
+                infoLog("attach on enable $pkg failed: ${ce?.message ?: t.message}")
+            }
+        }
+    }
+
+    /** Schedules a detach on the watcher worker after the UI has already saved enabled=false. */
+    fun requestDetach(pkg: String, reason: String = "disabled") {
+        post {
+            runCatching { runtime.detach(pkg, reason) }
+                .onFailure { infoLog("detach $pkg failed: ${it.message}") }
+        }
+    }
+
     private fun scheduleTick() {
         if (!started) return
         if (!tickQueued.compareAndSet(false, true)) return
@@ -233,14 +258,7 @@ class TargetWatcher(
         }
 
         // prune sessions whose process vanished without a detach event
-        for (cfg in apps) {
-            val rt = runtime.getRuntime(cfg.pkg) ?: continue
-            for (s in rt.sessions.values.toList()) {
-                if (RuntimeManager.shouldPruneSession(s.createdAt, tickStartedAt, s.pid, alivePids)) {
-                    runtime.pruneDeadSession(cfg.pkg, s.sessionId, "pid ${s.pid} gone")
-                }
-            }
-        }
+        runtime.pruneDeadSessions(alivePids, tickStartedAt)
 
         if (!settings.autoAttach) return
         for (cfg in apps) {
@@ -284,7 +302,7 @@ class TargetWatcher(
             }
             filterWaitLogged.remove("$pkg|$filter")
             if (fuse.isFused(pkg)) continue
-            val attached = runtime.sessionPids(pkg)
+            val attached = runtime.sessionPidsSnapshot(pkg)
             val missing = pids.filter { it !in attached }
             if (missing.isEmpty()) continue
             val now = System.currentTimeMillis()
