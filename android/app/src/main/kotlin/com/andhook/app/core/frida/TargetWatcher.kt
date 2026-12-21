@@ -68,9 +68,9 @@ object ProcessMatch {
 }
 
 /**
- * 1-second target poller (DESIGN §3.6): detects enabled apps' new pids and asks
- * [RuntimeManager] to auto-attach. All work runs on the facade executor via [post];
- * ticks never overlap.
+ * Sub-second target poller (DESIGN §3.6): detects enabled apps' new pids and asks
+ * [RuntimeManager] to auto-attach. Ticks run on a dedicated worker via [post]
+ * and never overlap.
  */
 class TargetWatcher(
     private val runtime: RuntimeManager,
@@ -79,11 +79,14 @@ class TargetWatcher(
     private val settingsProvider: () -> Settings,
     private val post: (() -> Unit) -> Unit,
     private val log: (String) -> Unit,
+    private val infoLog: (String) -> Unit = { msg -> log(msg) },
 ) {
     private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "andhook-watcher").apply { isDaemon = true }
     }
     private val tickQueued = AtomicBoolean(false)
+    private val lastPids = HashMap<String, List<Int>>()
+    private val frozenNotice = HashMap<String, String>()
 
     @Volatile
     private var started = false
@@ -91,7 +94,7 @@ class TargetWatcher(
     fun start() {
         if (started) return
         started = true
-        scheduler.scheduleWithFixedDelay({ scheduleTick() }, 1500, 1000, TimeUnit.MILLISECONDS)
+        scheduler.scheduleWithFixedDelay({ scheduleTick() }, 500, 600, TimeUnit.MILLISECONDS)
     }
 
     fun stop() {
@@ -113,7 +116,7 @@ class TargetWatcher(
         }
     }
 
-    /** Must be called on the facade executor. */
+    /** Must be called on the watcher worker thread. */
     private fun tick() {
         val settings = settingsProvider()
         if (!server.serverInfo.connected) return
@@ -122,7 +125,6 @@ class TargetWatcher(
         val procs = runtime.listProcesses()
         if (procs.isEmpty()) return
         val alivePids = procs.map { it.pid }.toSet()
-        val now = System.currentTimeMillis()
 
         // prune sessions whose process vanished without a detach event
         for (cfg in apps) {
@@ -136,19 +138,49 @@ class TargetWatcher(
         for (cfg in apps) {
             val pkg = cfg.pkg
             if (!cfg.autoAttach) continue
-            if (fuse.isFused(pkg)) continue
             val includeSub = settings.autoAttachSubprocess && cfg.autoAttachSubprocess
             val pids = ProcessMatch.matchEntries(procs, pkg, includeSub, runtime.appUid(pkg), cfg.appName)
+            val previous = lastPids[pkg]
+            if (pids != previous) {
+                lastPids[pkg] = pids
+                frozenNotice.remove(pkg)
+                if (pids.isNotEmpty()) {
+                    val desc = procs.filter { it.pid in pids }
+                        .joinToString(",") { "${it.pid}:${it.name}" }
+                    infoLog("watcher: matched $pkg pid=$desc")
+                    // A new process instance deserves an immediate try even if the previous
+                    // one failed to attach (e.g. it was frozen while starting).
+                    runtime.resetBackoff(pkg)
+                } else if (!previous.isNullOrEmpty()) {
+                    infoLog("watcher: $pkg process gone")
+                }
+            }
             if (pids.isEmpty()) continue
+            if (fuse.isFused(pkg)) continue
             val attached = runtime.sessionPids(pkg)
             val missing = pids.filter { it !in attached }
             if (missing.isEmpty()) continue
-            if (now < runtime.backoffState(pkg).nextAttemptAt) continue
-            if (missing.all { runtime.isFrozen(it) }) continue
+            if (System.currentTimeMillis() < runtime.backoffState(pkg).nextAttemptAt) continue
+            val key = missing.sorted().joinToString(",")
+            if (missing.all { runtime.isFrozen(it) }) {
+                if (frozenNotice[pkg] != key) {
+                    frozenNotice[pkg] = key
+                    log("auto-attach $pkg: 目标进程看似冻结/暂停 (pid=$key)，仍尝试注入")
+                }
+            } else {
+                frozenNotice.remove(pkg)
+            }
+            infoLog("auto-attach $pkg started (pid=$key) [watcher]")
             try {
                 runtime.attach(pkg, "watcher")
             } catch (t: Throwable) {
-                if (t is CoreException && t.code == "APP_FROZEN") continue
+                if (t is CoreException && t.code == "APP_FROZEN") {
+                    if (frozenNotice[pkg] != key) {
+                        frozenNotice[pkg] = key
+                        log("auto-attach $pkg skipped: 目标进程被系统冻结 (pid=$key)，解除冻结后自动重试")
+                    }
+                    continue
+                }
                 log("auto-attach $pkg failed: ${t.message}")
             }
         }

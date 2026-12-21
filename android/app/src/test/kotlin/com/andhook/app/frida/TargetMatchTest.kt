@@ -3,7 +3,9 @@ package com.andhook.app.frida
 import com.andhook.app.core.frida.ProcessMatch
 import com.andhook.app.core.frida.RuntimeManager
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import com.andhook.app.core.InjectNotifier
 import org.junit.Test
 
 class TargetMatchTest {
@@ -65,6 +67,33 @@ class TargetMatchTest {
             listOf(300),
             ProcessMatch.matchEntries(entries, "com.ss.android.ugc.aweme", includeSub = false, appUid = 10234),
         )
+    }
+
+    @Test
+    fun relaunchCoalescingCoversOnlyTheShortDuplicateWindow() {
+        assertTrue(RuntimeManager.shouldCoalesceRelaunch(1000L, 1000L))
+        assertTrue(RuntimeManager.shouldCoalesceRelaunch(1000L, 2200L))
+        assertFalse(RuntimeManager.shouldCoalesceRelaunch(1000L, 2600L))
+        assertFalse(RuntimeManager.shouldCoalesceRelaunch(0L, 1000L))
+    }
+
+    @Test
+    fun transientAttachFailuresDoNotTripTheFuse() {
+        assertTrue(RuntimeManager.isTransientAttachError("Timeout was reached"))
+        assertTrue(RuntimeManager.isTransientAttachError("attach timed out after 5s"))
+        assertTrue(RuntimeManager.isTransientAttachError("Unable to attach to process frozen by the cgroup freezer"))
+        assertTrue(RuntimeManager.isTransientAttachError("pid 123 gone"))
+        assertFalse(RuntimeManager.isTransientAttachError("Permission denied"))
+        assertFalse(RuntimeManager.isTransientAttachError("script syntax error"))
+    }
+
+    @Test
+    fun injectSuccessPopupTextContainsTargetPidAndScripts() {
+        val text = InjectNotifier.successText("抖音", "com.ss.android.ugc.aweme", 23151, 2, "watcher")
+        assertTrue(text.contains("抖音"))
+        assertTrue(text.contains("23151"))
+        assertTrue(text.contains("2 个脚本"))
+        assertTrue(text.contains("自动重挂"))
     }
 
     @Test

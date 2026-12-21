@@ -99,6 +99,8 @@ class S {
   String get settingsAbout => t('关于', 'About');
   String get autostart => t('开机自启', 'Start on boot');
   String get autoAttach => t('自动重挂', 'Auto re-attach');
+  String get injectSuccessNotify => t('注入成功弹窗提示', 'Popup on injection success');
+  String get injectSuccessNotifyDesc => t('整体注入成功时弹出系统通知横幅，便于确认是否注入成功', 'Show a heads-up notification when injection succeeds');
   String get autoRelaunch => t('自动拉起目标', 'Auto relaunch target');
   String get prelude => t('注入 prelude（frida-java-bridge）', 'Inject prelude (frida-java-bridge)');
   String get maxRecordsMb => t('每包记录上限 (MB)', 'Max records per package (MB)');
