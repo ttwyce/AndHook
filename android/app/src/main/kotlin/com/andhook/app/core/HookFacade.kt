@@ -1159,6 +1159,7 @@ class HookFacade(private val context: Context) {
                 "processMatchIncludeSub" to includeSub,
                 "hooks" to cfg.hooks.map { it.toJson().toMap() },
                 "extensionKeys" to cfg.extensions.keys().asSequence().toList(),
+                "extensionValues" to cfg.extensions.toMap(),
                 "matchedPids" to pids,
                 "matchedProcesses" to procs.filter { it.pid in pids }.map {
                     mapOf("pid" to it.pid, "name" to it.name, "uid" to it.uid)

@@ -21,6 +21,8 @@ object ExtensionJs {
   var EXT = __EXT_JSON__;
   if (typeof Java === 'undefined') {
     console.log('[AndHook ext] Java bridge unavailable');
+    try { send({ type: '__AH_READY', stage: 'extensions', ok: false, detail: 'Java bridge unavailable' }); } catch (e) {}
+    try { send({ type: 'EXT_STATUS', ok: false, okCount: 0, failCount: 0, result: 'Java bridge 未就绪（请开启 prelude）' }); } catch (e) {}
     return;
   }
   Java.perform(function () {
@@ -43,6 +45,16 @@ object ExtensionJs {
         if (__ah_wantStack) { var s = __ah_stack(); if (s) o.stack = s; }
         send(o);
       } catch (e) {}
+    };
+    var __ah_extOk = 0;
+    var __ah_extFail = 0;
+    var __ah_extFailed = [];
+    var __ah_extDone = function (name) { __ah_extOk++; };
+    var __ah_extFailHook = function (name, e) {
+      __ah_extFail++;
+      __ah_extFailed.push(name + ': ' + __ah_str(e));
+      console.log('[AndHook ext] ' + name + ' hook failed: ' + e);
+      try { send({ type: 'ERROR', subType: 'ext_install', className: name, result: __ah_str(e) }); } catch (e2) {}
     };
 """
     private val BLOCK_BASE64 = """
@@ -74,8 +86,9 @@ object ExtensionJs {
           __ah_rec('EXT_ALGO', 'base64', 'android.util.Base64', 'decode', [__ah_b64(input), flags], __ah_b64(r));
           return r;
         };
+        __ah_extDone('base64');
       } catch (e) {
-        console.log('[AndHook ext] base64 hook failed: ' + e);
+        __ah_extFailHook('base64', e);
       }
     }
 """
@@ -113,8 +126,9 @@ object ExtensionJs {
           } catch (e2) {}
           return r;
         };
+        __ah_extDone('messageDigest');
       } catch (e) {
-        console.log('[AndHook ext] messageDigest hook failed: ' + e);
+        __ah_extFailHook('messageDigest', e);
       }
     }
 """
@@ -152,8 +166,9 @@ object ExtensionJs {
           } catch (e2) {}
           return r;
         };
+        __ah_extDone('hmac');
       } catch (e) {
-        console.log('[AndHook ext] hmac hook failed: ' + e);
+        __ah_extFailHook('hmac', e);
       }
     }
 """
@@ -195,8 +210,9 @@ object ExtensionJs {
           } catch (e2) {}
           return r;
         };
+        __ah_extDone('cipher');
       } catch (e) {
-        console.log('[AndHook ext] cipher hook failed: ' + e);
+        __ah_extFailHook('cipher', e);
       }
     }
 """
@@ -215,8 +231,9 @@ object ExtensionJs {
           try { __ah_rec('EXT_TOAST', 'makeText', 'android.widget.Toast', 'makeText', ['resId=' + resId, duration], ''); } catch (e2) {}
           return this.makeText(ctx, resId, duration);
         };
+        __ah_extDone('recordToast');
       } catch (e) {
-        console.log('[AndHook ext] recordToast hook failed: ' + e);
+        __ah_extFailHook('recordToast', e);
       }
     }
 """
@@ -236,8 +253,9 @@ object ExtensionJs {
           if (cancel) return;
           return this.show();
         };
+        __ah_extDone('dialog');
       } catch (e) {
-        console.log('[AndHook ext] dialog hook failed: ' + e);
+        __ah_extFailHook('dialog', e);
       }
     }
 """
@@ -285,8 +303,9 @@ object ExtensionJs {
           }
           return r;
         };
+        __ah_extDone('signature');
       } catch (e) {
-        console.log('[AndHook ext] signature hook failed: ' + e);
+        __ah_extFailHook('signature', e);
       }
     }
 """
@@ -347,8 +366,9 @@ object ExtensionJs {
           if (EXT.filterClipboard.blockRead === true) return false;
           return r;
         };
+        __ah_extDone('filterClipboard');
       } catch (e) {
-        console.log('[AndHook ext] filterClipboard hook failed: ' + e);
+        __ah_extFailHook('filterClipboard', e);
       }
     }
 """
@@ -375,8 +395,9 @@ object ExtensionJs {
           try { __ah_rec('EXT_EXIT', 'exit', 'java.lang.Runtime', 'exit', [code], __ah_allowExit ? 'allowed' : 'blocked'); } catch (e2) {}
           if (__ah_allowExit) return this.exit(code);
         };
+        __ah_extDone('exitConfig');
       } catch (e) {
-        console.log('[AndHook ext] exitConfig hook failed: ' + e);
+        __ah_extFailHook('exitConfig', e);
       }
     }
 """
@@ -415,8 +436,9 @@ object ExtensionJs {
           }
           return this.createNewFile();
         };
+        __ah_extDone('fileMonitor');
       } catch (e) {
-        console.log('[AndHook ext] fileMonitor hook failed: ' + e);
+        __ah_extFailHook('fileMonitor', e);
       }
     }
 """
@@ -445,8 +467,9 @@ object ExtensionJs {
           } catch (e2) {}
           return r;
         };
+        __ah_extDone('detectVpn');
       } catch (e) {
-        console.log('[AndHook ext] detectVpn hook failed: ' + e);
+        __ah_extFailHook('detectVpn', e);
       }
     }
 """
@@ -472,10 +495,24 @@ object ExtensionJs {
           }
           return this.getInt(cr, name, def);
         };
+        __ah_extDone('blockAdb');
       } catch (e) {
-        console.log('[AndHook ext] blockAdb hook failed: ' + e);
+        __ah_extFailHook('blockAdb', e);
       }
     }
+
+    var __ah_extTotal = __ah_extOk + __ah_extFail;
+    var __ah_extSummary;
+    if (__ah_extTotal === 0) {
+      __ah_extSummary = '未启用具体扩展 Hook';
+    } else if (__ah_extFail > 0) {
+      __ah_extSummary = '成功安装 ' + __ah_extOk + ' 项，失败 ' + __ah_extFail + ' 项：' + __ah_extFailed.join('; ');
+    } else {
+      __ah_extSummary = '成功安装 ' + __ah_extOk + ' 项';
+    }
+    var __ah_extAllOk = __ah_extTotal > 0 && __ah_extFail === 0;
+    try { send({ type: '__AH_READY', stage: 'extensions', ok: __ah_extAllOk, detail: __ah_extSummary }); } catch (e) {}
+    try { send({ type: 'EXT_STATUS', ok: __ah_extAllOk, okCount: __ah_extOk, failCount: __ah_extFail, result: __ah_extSummary }); } catch (e) {}
 """
 
     private val BLOCKS: List<String> = listOf(

@@ -88,6 +88,23 @@ class ExtensionJsTest {
         assertTrue(out.contains("if (EXT.recordToast === true)"))
     }
 
+    @Test fun enabledScriptReportsInstallStatusForExtensions() {
+        val out = ExtensionJs.generate(allOn(), Settings())
+        assertTrue(out.contains("__ah_extDone("))
+        assertTrue(out.contains("__ah_extFailHook("))
+        assertTrue(out.contains("type: '__AH_READY', stage: 'extensions'"))
+        assertTrue(out.contains("type: 'EXT_STATUS'"))
+        assertEquals(12, Regex("__ah_extDone\\('").findAll(out).count())
+        assertEquals(12, Regex("__ah_extFailHook\\('").findAll(out).count())
+        for (name in listOf(
+            "base64", "messageDigest", "hmac", "cipher", "recordToast", "dialog",
+            "signature", "filterClipboard", "exitConfig", "fileMonitor", "detectVpn", "blockAdb",
+        )) {
+            assertTrue("missing success marker for $name", out.contains("__ah_extDone('$name')"))
+            assertTrue("missing failure marker for $name", out.contains("__ah_extFailHook('$name'"))
+        }
+    }
+
     @Test fun unsupportedSwitchIsIgnored() {
         val ext = ExtensionCatalog.defaults()
         ext.put("all", true)

@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.12] — 2026-12-21
+
+### Fixed
+
+- **Release builds dropped all Frida script callbacks (root cause of empty script logs / missing records)**: R8 minification removed `FridaNative.onNativeMessage` and `onNativeDetached`, which are only called from `frida_jni.c` via `GetStaticMethodID` (not referenced from Kotlin). Release APKs therefore silently discarded every `send()` record, `console.log`, `__AH_READY` probe and session-detach event. Added `android/app/proguard-rules.pro` keeping `com.andhook.app.core.frida.FridaNative` and verified the callbacks remain in the release dex.
+- **Extension Hook success/failure feedback**: `ExtensionJs` now tracks each enabled extension block's installation result, reports failures as `ERROR`/`ext_install` records and emits `EXT_STATUS` plus `__AH_READY` (`stage=extensions`) with “成功安装 N 项” / failed extension names, including the explicit “未启用具体扩展 Hook” case when `all` is on but no specific switch is enabled. `ScriptLog` maps `EXT_STATUS` to a record and log line.
+- The app detail **扩展** tab now shows a live Hook status banner (green success / red failure with detail) based on the latest `EXT_STATUS` record.
+- Diagnostics export now includes full `extensionValues` (not just keys), making it possible to confirm which extension switches are actually on.
+- Bumped app/MCP version strings to `0.2.12` (`pubspec.yaml` 0.2.12+14). Added 2 Kotlin tests (115 Kotlin tests total).
+
 ## [0.2.11] — 2026-12-21
 
 ### Fixed
@@ -121,6 +131,7 @@ First buildable implementation of the v0.2 design (`docs/DESIGN.md`).
 
 - Initial design document (`docs/DESIGN.md` v0.2) and repository scaffold.
 
+[0.2.12]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.12
 [0.2.11]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.11
 [0.2.10]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.10
 [0.2.9]: https://github.com/ttwyce/AndHook/releases/tag/v0.2.9
