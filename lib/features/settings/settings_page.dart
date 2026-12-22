@@ -668,7 +668,7 @@ class SettingsPage extends ConsumerWidget {
           Text(
               '${s.aboutFrida}: ${status?.fridaVersion.isNotEmpty == true ? status!.fridaVersion : '-'}'),
           const SizedBox(height: 4),
-          const SelectableText('https://github.com/ttwyce/AndHook · Apache-2.0'),
+          const SelectableText('https://github.com/ttwyce/AndHook · GPL-3.0'),
           const SizedBox(height: 8),
           Row(
             children: [
