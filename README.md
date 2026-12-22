@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ttwyce/AndHook/actions/workflows/ci.yml/badge.svg)](https://github.com/ttwyce/AndHook/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ttwyce/AndHook?sort=semver)](https://github.com/ttwyce/AndHook/releases)
-[![License](https://img.shields.io/github/license/ttwyce/AndHook)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/Android-8.0%2B%20%C2%B7%20arm64--v8a-3DDC84)
 ![Flutter](https://img.shields.io/badge/UI-Flutter-02569B)
 
