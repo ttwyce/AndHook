@@ -58,8 +58,6 @@ class AppRuntime {
     this.injected = false,
     this.scriptCount = 0,
     this.loadedScripts = const [],
-    this.fuse = false,
-    this.fuseReason = '',
     this.lastError = '',
   });
 
@@ -68,8 +66,6 @@ class AppRuntime {
   final bool injected;
   final int scriptCount;
   final List<String> loadedScripts;
-  final bool fuse;
-  final String fuseReason;
   final String lastError;
 
   factory AppRuntime.fromJson(Map<String, dynamic> j) => AppRuntime(
@@ -80,8 +76,6 @@ class AppRuntime {
         loadedScripts: (j['loadedScripts'] as List? ?? const [])
             .map((e) => e.toString())
             .toList(),
-        fuse: j['fuse'] == true,
-        fuseReason: _s(j['fuseReason']),
         lastError: _s(j['lastError']),
       );
 }
@@ -202,7 +196,6 @@ class InstalledApp {
     this.scriptCount = 0,
     this.pid = 0,
     this.injected = false,
-    this.fuse = false,
     this.lastError = '',
   });
 
@@ -221,10 +214,9 @@ class InstalledApp {
   final int scriptCount;
   final int pid;
   final bool injected;
-  final bool fuse;
   final String lastError;
 
-  InstalledApp copyWith({bool? enabled, bool? injected, int? pid, bool? fuse, String? lastError}) => InstalledApp(
+  InstalledApp copyWith({bool? enabled, bool? injected, int? pid, String? lastError}) => InstalledApp(
         pkg: pkg,
         label: label,
         icon: icon,
@@ -240,7 +232,6 @@ class InstalledApp {
         scriptCount: scriptCount,
         pid: pid ?? this.pid,
         injected: injected ?? this.injected,
-        fuse: fuse ?? this.fuse,
         lastError: lastError ?? this.lastError,
       );
 
@@ -260,7 +251,6 @@ class InstalledApp {
         scriptCount: j['scriptCount'] is int ? j['scriptCount'] as int : 0,
         pid: j['pid'] is int ? j['pid'] as int : 0,
         injected: j['injected'] == true,
-        fuse: j['fuse'] == true,
         lastError: _s(j['lastError']),
       );
 }

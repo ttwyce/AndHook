@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.25** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.26** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -14,20 +14,20 @@ Version **v0.2.25** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 | Native hooks | ❌ | ✅ Frida scripts |
 | Frida script management | ❌ (export only) | ✅ multi-script repo, templates, file/clipboard import, hot reload, logs |
 | Injection source | LSPosed framework | external frida-server (default `127.0.0.1:8848`) / built-in frida-server (`27042`, needs root) |
-| Persistence | framework scope | ✅ per-app JSON config, auto-attach, fuse, boot autostart |
-| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **53 tools**, `http://127.0.0.1:18082/mcp` |
+| Persistence | framework scope | ✅ per-app JSON config, auto-attach, crash/exit audit records, boot autostart |
+| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **52 tools**, `http://127.0.0.1:18082/mcp` |
 | UI | Kotlin + Compose | **Flutter** (Riverpod + go_router) |
 
 ## Feature map
 
 - **Home** — installed-app list with real app icons (search / only-configured / only-running; enabled apps sorted to the top), global enable switch, engine status card with **Root activation status** (su detection, authorization state, Magisk/KernelSU/APatch manager, one-tap re-check), add app by package name.
 - **Back-key guard** — system Back on the Home tab only exits after a second press within 2 seconds (first press shows “再按一次返回键退出 AndHook”); Back on 记录 / 脚本 / 设置 returns to Home instead of exiting. Sub-pages keep normal Back navigation. Toggle **返回键防误触** in Settings → Behavior (on by default) restores immediate exit when off.
-- **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / clear-fuse / auto-attach; **注入时机** settings (auto-attach delay 0–300 s and optional process-name filter with `*` wildcard); per-script **运行状态** (运行中 / 未加载 / 加载失败 / 运行报错, PID, last error, log & record counters), one-tap **查看日志**, and log filtering by script + level (records also filterable by script).
+- **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / auto-attach; **注入时机** settings (auto-attach delay 0–300 s and optional process-name filter with `*` wildcard); per-script **运行状态** (运行中 / 未加载 / 加载失败 / 运行报错, PID, last error, log & record counters), one-tap **查看日志**, and log filtering by script + level (records also filterable by script).
 - **Hook editor** — 12-field `HookConfig`, 11 hook modes, value syntax (`string/int/boolean/null/class(...)`), validation, save → auto generate JS.
 - **Script repository** — per-app scripts, built-in templates (empty / Java hook / native hook / SSL pinning), file/clipboard import, generated `__generated__.js` read-only view, hot reload, per-script enable.
 - **Script editor checks** — **语法预检** (dependency-free JS scanner for unbalanced brackets / unterminated strings, templates, comments, regex with line & column; save warns on failure with override) and **一键试跑** (temporarily loads unsaved editor code into the live target, attaches first if needed, captures console/send/runtime errors for ~0.7 s and unloads without saving).
 - **Extension catalog** — metadata-driven switches (base64, messageDigest, hmac, cipher, recordToast/Dialog/Signature, guiseSign, filterClipboard, exitConfig, fileMonitor, detectVpn, blockAdb) compiled into the generated JS.
-- **Records** — SQLite ring buffer (per-package cap + global cap), filters (type / keyword / package / marked), cursor paging, detail sheet, JSON/JSONL export, clear.
+- **Records** — SQLite ring buffer (per-package cap + global cap), filters (type / keyword / package / marked), cursor paging, detail sheet, JSON/JSONL export, clear. **CRASH / EXIT audit records**: every unexpected session detach writes a dedicated `CRASH` or `EXIT` record + engine log with Frida detach reason, crash summary/report/PID/process name/parameters, session uptime, scripts loaded before the crash and their age/last error, best-effort target-alive check, and `logcat -b crash` snapshot. There is **no fuse / circuit breaker** and no crash-based pause: hooking anti-debug apps crashes regularly, so injection is never blocked by crash history.
 - **Memory DEX dump (脱壳)** — App detail **脱壳** entry (also from DEX Browser's app bar): ensures the target is injected, then collects DEX files still present in `BaseDexClassLoader` paths and scans readable memory ranges (`Process.enumerateRanges` + chunked `Memory.scanSync`) for standard DEX magic (`dex\n035`–`041`). A second deep-search pass looks for DEX headers whose magic was wiped or damaged by a packer (header-size + endian signature), attempts header repair (magic, file size, endian tag, table offsets, SHA-1/Adler-32), and validates everything with `DexParser`. Injects the Java-bridge prelude into the dump script so classloader path discovery works on Frida 17, also enumerates custom `BaseDexClassLoader` subclasses, scans the app's own files/cache dirs for decrypted `*.dex` files and mapped `.dex` mappings, retries damaged Bangcle hits through `DexHeaderRepair`, and caps each scan range at 16 GB within a 40 s scan budget (partial results are still saved on timeout). DEX bytes stream back as binary Frida messages; limits are 50 DEX / 128 MB per run, 64 MB per DEX; up to 8 batches are stored per app. Dumped DEX files open in the DEX Browser (search classes, one-tap Hook creation) and a batch can be exported/share as a ZIP. UI shows a result summary even for zero-result runs, and full scan stats are written to the in-app log. **Packer profiles (脱壳分类)**: the dump page auto-detects common packers from APK libs/Manifest (`libDexHelper.so` / `libSecShell.so` → 梆梆, `libjiagu*` → 360, `libshell*`/`libtup.so` → 腾讯乐固, `libexecmain.so`/`ijiami.*` → 爱加密, `libchaosvmp.so`/`libddog.so` → 娜迦) and lets the user pick 自动 / 梆梆 / 360 / 腾讯乐固 / 爱加密 / 娜迦 / 自研; the Bangcle profile (first enhanced profile) prioritizes anonymous/memfd/`.vdex`/`.odex`/app-data ranges, adds a 48 s budget and a corrupted-magic pass (`dex\n`, catches wiped version bytes), and flags suspected shell DEX files and methods whose code was extracted (`code_off=0`).
 - **DEX browser & Smali** — pure-Kotlin `classes*.dex` parser (classes / methods / fields, paging), smali text parser, one-tap "create hook" from a class/method.
 - **Network capture** — built-in OkHttp / HttpURLConnection / URL hook generator, body chunked read (256 KB cap, 500 entries), MCP `net_*` tools.
@@ -47,11 +47,11 @@ Version **v0.2.25** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 │ MainActivity → HookCoreService (foreground)                       │
 │ HookFacade ── single serialized mutation/query API for UI + MCP   │
 │  ├─ ServerManager ── external / embedded frida-server (su+xz)     │
-│  ├─ RuntimeManager ── TargetWatcher /proc polling, attach, fuse   │
+│  ├─ RuntimeManager ── TargetWatcher polling, attach, crash records│
 │  ├─ ScriptManager ── scripts/<pkg>/*.js, templates, prelude       │
 │  ├─ HookSource ── JsGenerator + ExtensionJs + NetCaptureJs        │
 │  ├─ RecordSink ── records/andhook.db (SQLite) + logs              │
-│  └─ McpServer ── McpRouter → McpTools (53 tools), Bearer, 127.0.0.1│
+│  └─ McpServer ── McpRouter → McpTools (52 tools), Bearer, 127.0.0.1│
 │ FridaEngine → FridaNative (JNI) → libfrida-core.a (static, arm64) │
 └───────────────────────────────────────────────────────────────────┘
 ```
@@ -95,8 +95,8 @@ Full transport, error codes, tool schemas and examples: [`docs/MCP.md`](docs/MCP
 
 ## Tests
 
-- **Kotlin** (`android/app/src/test`, 132 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / fuse policy / record SQL / record query / script log / JS syntax pre-check / injection delay & process-name filter matching / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export / UID+label process matching for renamed app processes.
-- **Flutter** (`test`, 26 tests): model parsing, descriptor helpers, script import helpers, editor pre-check/test-run & app-detail status/log-filter/timing widgets, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action.
+- **Kotlin** (`android/app/src/test`, 161 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / crash & exit record builder / detach reason classification / record SQL / record query / script log / JS syntax pre-check / injection delay & process-name filter matching / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export / UID+label process matching for renamed app processes.
+- **Flutter** (`test`, 41 tests): model parsing, descriptor helpers, script import helpers, editor pre-check/test-run & app-detail status/log-filter/timing widgets, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action, DEX dump/browser pages and performance/UI regressions.
 
 ## License
 

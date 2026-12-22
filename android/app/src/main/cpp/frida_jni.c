@@ -259,12 +259,64 @@ static void ah_on_script_message(FridaScript *script, const gchar *message, GByt
     ah_emit_message(script_id, message, data);
 }
 
+static void ah_append_crash_parameters(GString *out, FridaCrash *crash) {
+    GHashTable *params = crash != NULL ? frida_crash_get_parameters(crash) : NULL;
+    if (params == NULL) {
+        g_string_append(out, "{}");
+        return;
+    }
+    g_string_append_c(out, '{');
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, params);
+    int first = 1;
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (key == NULL) continue;
+        if (!first) g_string_append_c(out, ',');
+        first = 0;
+        json_escape(out, (const char *) key);
+        g_string_append_c(out, ':');
+        if (value == NULL) {
+            g_string_append(out, "null");
+        } else {
+            gchar *printed = g_variant_print((GVariant *) value, TRUE);
+            if (printed == NULL) {
+                g_string_append(out, "null");
+            } else if (g_variant_is_of_type((GVariant *) value, G_VARIANT_TYPE_STRING)) {
+                json_escape(out, g_variant_get_string((GVariant *) value, NULL));
+            } else if (g_variant_is_of_type((GVariant *) value, G_VARIANT_TYPE_BOOLEAN)) {
+                g_string_append(out, g_variant_get_boolean((GVariant *) value) ? "true" : "false");
+            } else if (g_variant_is_of_type((GVariant *) value, G_VARIANT_TYPE_INT64)) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%lld", (long long) g_variant_get_int64((GVariant *) value));
+                g_string_append(out, buf);
+            } else if (g_variant_is_of_type((GVariant *) value, G_VARIANT_TYPE_UINT64)) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%llu", (unsigned long long) g_variant_get_uint64((GVariant *) value));
+                g_string_append(out, buf);
+            } else {
+                json_escape(out, printed);
+            }
+            g_free(printed);
+        }
+    }
+    g_string_append_c(out, '}');
+}
+
 static void ah_on_session_detached(FridaSession *session, FridaSessionDetachReason reason, FridaCrash *crash, gpointer user_data) {
     (void) session;
     gint64 session_id = (gint64) (intptr_t) user_data;
 
     const gchar *summary = NULL;
-    if (crash != NULL) summary = frida_crash_get_summary(crash);
+    const gchar *process_name = NULL;
+    const gchar *report = NULL;
+    guint crash_pid = 0;
+    if (crash != NULL) {
+        summary = frida_crash_get_summary(crash);
+        process_name = frida_crash_get_process_name(crash);
+        report = frida_crash_get_report(crash);
+        crash_pid = frida_crash_get_pid(crash);
+    }
 
     GString *json = g_string_new("{\"reason\":");
     char num[32];
@@ -272,6 +324,15 @@ static void ah_on_session_detached(FridaSession *session, FridaSessionDetachReas
     g_string_append(json, num);
     g_string_append(json, ",\"crash\":");
     json_escape(json, summary != NULL ? summary : "");
+    g_string_append(json, ",\"crashPid\":");
+    snprintf(num, sizeof(num), "%u", crash_pid);
+    g_string_append(json, num);
+    g_string_append(json, ",\"crashProcessName\":");
+    json_escape(json, process_name != NULL ? process_name : "");
+    g_string_append(json, ",\"crashReport\":");
+    json_escape(json, report != NULL ? report : "");
+    g_string_append(json, ",\"crashParameters\":");
+    ah_append_crash_parameters(json, crash);
     g_string_append(json, "}");
 
     int attached = 0;

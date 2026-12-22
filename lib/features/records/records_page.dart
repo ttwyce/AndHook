@@ -31,7 +31,7 @@ class _RecordsPageState extends ConsumerState<RecordsPage> {
   bool _fetching = false;
   bool _refetch = false;
 
-  static const _types = ['LOG', 'HOOK', 'EXT_ALGO', 'EXT_CLIP', 'EXT_FILE', 'EXT_EXIT', 'EXT_TOAST', 'EXT_DIALOG', 'NET', 'ERROR'];
+  static const _types = ['LOG', 'HOOK', 'EXT_ALGO', 'EXT_CLIP', 'EXT_FILE', 'EXT_EXIT', 'EXT_TOAST', 'EXT_DIALOG', 'NET', 'ERROR', 'CRASH', 'EXIT'];
 
   @override
   void initState() {

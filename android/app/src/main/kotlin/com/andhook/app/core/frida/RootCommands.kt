@@ -118,6 +118,9 @@ object RootCommands {
     /** Last-resort default process table (`ps -A`), parsed by its PID/PPID/NAME header. */
     fun listProcessesDefault(): String = "ps -A"
 
+    /** Best-effort crash buffer snapshot used to enrich CRASH / EXIT records. */
+    fun crashLogcat(): String = "logcat -d -b crash -t 200"
+
     /** Defense in depth: only strings produced by this object may reach `su -c`. */
     fun isAllowed(command: String): Boolean {
         if (command.isEmpty() || command.length > 512) return false
@@ -161,6 +164,7 @@ object RootCommands {
         Regex(esc("ps -A -o PID,PPID,UID,ARGS")),
         Regex(esc("ps -A -o PID,PPID,UID,NAME")),
         Regex(esc("ps -A")),
+        Regex(esc("logcat -d -b crash -t 200")),
         freezeRegex("cat"),
         freezeRegex("echo 0 >"),
     )

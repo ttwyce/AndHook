@@ -2,12 +2,12 @@
 
 AndHook embeds a local [Model Context Protocol](https://modelcontextprotocol.io) server inside the Kotlin foreground service. Every UI action talks to the same `HookFacade` as the MCP tools, so anything you can do in the app can be automated from an MCP client.
 
-- **Version:** `0.2.25`
+- **Version:** `0.2.26`
 - **Endpoint:** `http://127.0.0.1:18082/mcp` (default; change port / enable LAN in Settings → MCP)
 - **Transport:** streamable HTTP, JSON-RPC 2.0 over `POST /mcp` (stateless; no SSE stream, no `Mcp-Session-Id` required)
 - **Protocol versions:** `2025-03-26` (preferred), compatible with `2025-06-18` and `2024-11-05` (negotiated from `initialize.params.protocolVersion`)
 - **Auth:** `Authorization: Bearer <48-hex token>`
-- **Tools:** 53
+- **Tools:** 52
 
 ## Enabling & token
 
@@ -47,7 +47,7 @@ Bodies may be `Content-Length` or `Transfer-Encoding: chunked`. Request `Content
 | `initialize` | Returns `protocolVersion`, `capabilities` (`tools`, `resources`, `prompts`), `serverInfo {name:"andhook-mcp", version}` and usage `instructions`. Unknown requested versions fall back to `2025-03-26`. |
 | `notifications/initialized` (any `notifications/*`) | No response. |
 | `ping` | `{}` |
-| `tools/list` | `{tools:[{name,title,description,inputSchema}]}` for all 53 tools. |
+| `tools/list` | `{tools:[{name,title,description,inputSchema}]}` for all 52 tools. |
 | `tools/call` | `params: {name, arguments}` → result below. Unknown tool → JSON-RPC `-32602`. |
 | `resources/list`, `resources/templates/list`, `prompts/list` | Empty arrays (declared for client compatibility). |
 | anything else | `-32601 Method not found` |
@@ -118,7 +118,7 @@ curl -s $URL -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
   "params":{"name":"app_set_enabled","arguments":{"pkg":"com.example.app","enabled":true}}}'
 ```
 
-## Tool reference (53)
+## Tool reference (52)
 
 Params are passed as `arguments`. Paths and types below mirror each tool's `inputSchema`; use `tools/list` for the authoritative machine-readable schema.
 
@@ -126,7 +126,7 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 
 | Tool | Description | Key arguments |
 |---|---|---|
-| `server_status` | Service/engine versions, injection source connection, injected apps, fuse list, MCP status | — |
+| `server_status` | Service/engine versions, injection source connection, injected apps, MCP status | — |
 | `server_start` | Start/switch injection source and connect | `mode: "external" \| "embedded"` |
 | `server_stop` | Disconnect frida-server and detach all sessions | — |
 | `embedded_status` | Built-in frida-server state / pid / port / version | — |
@@ -134,19 +134,18 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 | `embedded_stop` | Stop built-in frida-server | — |
 | `device_info` | Device model, Android version, ABI, root/`su` availability | — |
 
-### B. Apps & injection (10)
+### B. Apps & injection (9)
 
 | Tool | Description | Key arguments |
 |---|---|---|
 | `app_list` | Installed apps with label, version, configured/enabled/injected state, pid (icons omitted) | `query?`, `onlyConfigured?`, `limit?` (default 20, max 100), `offset?` |
-| `app_get` | One app's `AppConfig` + runtime state + fuse + scripts | `pkg` |
+| `app_get` | One app's `AppConfig` + runtime state + scripts | `pkg` |
 | `app_set_enabled` | Master switch; enabling attaches (or waits `injectDelaySec` when configured), disabling detaches & unloads | `pkg`, `enabled` |
 | `app_set_auto_attach` | Auto re-attach on process start/restart | `pkg`, `enabled` |
 | `app_set_inject_timing` | Per-app injection timing: auto-attach delay seconds (0–300) and optional process-name filter (comma-separated, `*` wildcard; empty = default package match) | `pkg`, `delaySec?`, `processFilter?` |
 | `app_attach` | Attach to the target process now | `pkg` |
 | `app_detach` | Detach all sessions of the package | `pkg` |
 | `app_relaunch` | force-stop then relaunch (prefers root shell) | `pkg` |
-| `app_clear_fuse` | Clear fuse state and retry injection | `pkg` |
 | `app_pid` | Main + child PIDs of the package | `pkg` |
 
 ### C. Scripts (10)

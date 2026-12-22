@@ -33,7 +33,7 @@ class McpTools(
 
     val tools: List<Tool> = buildList {
         // ---------------- A. status & lifecycle ----------------
-        add(Tool("server_status", "服务状态", "服务/引擎版本、注入源连接状态、已注入应用与熔断列表、MCP 版本", schema()) {
+        add(Tool("server_status", "服务状态", "服务/引擎版本、注入源连接状态、已注入应用与 MCP 版本", schema()) {
             call("getStatus", JSONObject())
         })
         add(Tool(
@@ -116,7 +116,7 @@ class McpTools(
                 "hasMore" to (offset + page.size < filtered.size),
             )
         })
-        add(Tool("app_get", "应用详情", "单个应用的 AppConfig + 运行状态 + 熔断信息 + 脚本列表", schema(required = listOf("pkg"), props = {
+        add(Tool("app_get", "应用详情", "单个应用的 AppConfig + 运行状态 + 脚本列表", schema(required = listOf("pkg"), props = {
             put("pkg", str("应用包名"))
         })) { a -> call("appGet", JSONObject().put("pkg", a.optString("pkg"))) })
         add(Tool("app_set_enabled", "应用总开关", "开启会触发 attach；关闭会 detach 并卸载脚本", schema(required = listOf("pkg", "enabled"), props = {
@@ -144,9 +144,6 @@ class McpTools(
         add(Tool("app_relaunch", "重启应用", "force-stop 后重新拉起目标应用（优先 root shell）", schema(required = listOf("pkg"), props = {
             put("pkg", str("应用包名"))
         })) { a -> call("appRelaunch", JSONObject().put("pkg", a.optString("pkg"))) })
-        add(Tool("app_clear_fuse", "解除熔断", "清除目标应用的熔断状态并重试注入", schema(required = listOf("pkg"), props = {
-            put("pkg", str("应用包名"))
-        })) { a -> call("appClearFuse", JSONObject().put("pkg", a.optString("pkg"))) })
         add(Tool("app_pid", "进程 PID", "当前主进程与子进程 PID 列表", schema(required = listOf("pkg"), props = {
             put("pkg", str("应用包名"))
         })) { a -> call("appPid", JSONObject().put("pkg", a.optString("pkg"))) })

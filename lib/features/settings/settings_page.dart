@@ -10,7 +10,7 @@ import '../../core/models/models.dart';
 import '../../core/state/providers.dart';
 import '../../core/widgets/common.dart';
 
-const kAppVersion = '0.2.25';
+const kAppVersion = '0.2.26';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -277,17 +277,6 @@ class SettingsPage extends ConsumerWidget {
             subtitle: Text(s.backGuardDesc),
             value: settings.backGuard,
             onChanged: (v) => _patch(context, ref, (c) => c.copyWith(backGuard: v)),
-          ),
-          ListTile(
-            dense: true,
-            title: Text(s.fuseThreshold),
-            subtitle: Text('${settings.fuseThreshold}'),
-            trailing: const Icon(Icons.edit_outlined),
-            onTap: () => _editText(context, ref,
-                title: s.fuseThreshold,
-                initial: '${settings.fuseThreshold}',
-                numeric: true,
-                apply: (c, v) => c.copyWith(fuseThreshold: int.tryParse(v) ?? c.fuseThreshold)),
           ),
         ],
       ),

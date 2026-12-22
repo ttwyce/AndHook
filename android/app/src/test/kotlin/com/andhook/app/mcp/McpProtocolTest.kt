@@ -78,12 +78,12 @@ class McpProtocolTest {
     @Test fun toolsListHas53ToolsWithSchemas() {
         val router = newRouter()
         val tools = rpc(router, "tools/list").getJSONObject("result").getJSONArray("tools")
-        assertEquals(53, tools.length())
+        assertEquals(52, tools.length())
         val names = (0 until tools.length()).map { tools.getJSONObject(it).getString("name") }.toSet()
         for (expected in listOf(
             "server_status", "server_start", "server_stop", "embedded_status", "embedded_start", "embedded_stop",
             "device_info", "app_list", "app_get", "app_set_enabled", "app_set_auto_attach", "app_set_inject_timing", "app_attach", "app_detach",
-            "app_relaunch", "app_clear_fuse", "app_pid", "script_list", "script_get", "script_import", "script_delete",
+            "app_relaunch", "app_pid", "script_list", "script_get", "script_import", "script_delete",
             "script_set_enabled", "script_reload", "script_check", "script_test_run", "script_status", "script_templates", "hook_list", "hook_get", "hook_add", "hook_update",
             "hook_delete", "hook_toggle", "hook_export_js", "extension_get", "extension_patch", "extension_options",
             "record_list", "record_get", "record_stats", "record_set_state", "record_delete", "record_clear", "log_list",

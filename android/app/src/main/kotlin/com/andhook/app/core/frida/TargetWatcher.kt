@@ -148,7 +148,6 @@ object InjectDelayGate {
 class TargetWatcher(
     private val runtime: RuntimeManager,
     private val server: ServerManager,
-    private val fuse: FusePolicy,
     private val settingsProvider: () -> Settings,
     private val post: (() -> Unit) -> Unit,
     private val log: (String) -> Unit,
@@ -321,7 +320,6 @@ class TargetWatcher(
                 continue
             }
             filterWaitLogged.remove("$pkg|$filter")
-            if (fuse.isFused(pkg)) continue
             val attached = runtime.sessionPidsSnapshot(pkg)
             val missing = when {
                 explicitMulti -> pids.filter { it !in attached }

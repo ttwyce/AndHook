@@ -68,7 +68,6 @@ class _PerfBridge implements CoreBridge {
                 'injected': true,
                 'pid': 4321,
                 'scriptCount': 1,
-                'fuse': false,
               },
               {
                 'pkg': 'com.other.two',
@@ -80,7 +79,6 @@ class _PerfBridge implements CoreBridge {
                 'injected': false,
                 'pid': 0,
                 'scriptCount': 0,
-                'fuse': false,
               },
             ],
           };
@@ -108,7 +106,7 @@ class _PerfBridge implements CoreBridge {
             'processFilter': '',
             'autoDexDump': false,
           },
-          'runtime': {'injected': false, 'pid': 0, 'fuse': false, 'lastError': ''},
+          'runtime': {'injected': false, 'pid': 0, 'lastError': ''},
         };
       case 'hookList':
         return {'hooks': []};

@@ -41,7 +41,7 @@ class RecordQueryTest {
         assertEquals("time <= ?", parts[5])
         assertEquals("marked = ?", parts[6])
         assertEquals(
-            listOf("com.demo.app", "HOOK_RESULT", "a.js") + List(6) { "%login%" } + listOf("100", "200", "1"),
+            listOf("com.demo.app", "HOOK_RESULT", "a.js") + List(7) { "%login%" } + listOf("100", "200", "1"),
             w.args,
         )
     }

@@ -88,7 +88,6 @@ data class Settings(
     var recordBase64: Boolean = false,
     var recordHex: Boolean = false,
     var redact: Boolean = false,
-    var fuseThreshold: Int = 3,
     var mcpEnabled: Boolean = false,
     var mcpPort: Int = 18082,
     var mcpLan: Boolean = false,
@@ -122,7 +121,6 @@ data class Settings(
         o.put("recordBase64", recordBase64)
         o.put("recordHex", recordHex)
         o.put("redact", redact)
-        o.put("fuseThreshold", fuseThreshold)
         o.put("mcpEnabled", mcpEnabled)
         o.put("mcpPort", mcpPort)
         o.put("mcpLan", mcpLan)
@@ -135,7 +133,6 @@ data class Settings(
     fun normalized(): Settings = copy(
         injectMode = if (injectMode == "embedded") "embedded" else "external",
         theme = if (theme in setOf("system", "light", "dark")) theme else "system",
-        fuseThreshold = fuseThreshold.coerceIn(1, 20),
         maxRecordsMb = maxRecordsMb.coerceIn(1, 512),
         port = port.coerceIn(1, 65535),
         embeddedPort = embeddedPort.coerceIn(1, 65535),
@@ -146,7 +143,7 @@ data class Settings(
         private val KNOWN = setOf(
             "injectMode", "host", "port", "embeddedPort", "autostart", "autoAttach",
             "autoRelaunch", "spawnRelaunch", "autoAttachSubprocess", "autoDexDumpDefault", "prelude", "notifyOnInjectSuccess", "backGuard", "maxRecordsMb",
-            "recordStack", "recordBase64", "recordHex", "redact", "fuseThreshold",
+            "recordStack", "recordBase64", "recordHex", "redact",
             "mcpEnabled", "mcpPort", "mcpLan", "mcpToken", "theme", "locale",
         )
 
@@ -156,7 +153,7 @@ data class Settings(
             val it = o.keys()
             while (it.hasNext()) {
                 val k = it.next()
-                if (k !in KNOWN) extra.put(k, o.opt(k))
+                if (k !in KNOWN && k != "fuseThreshold") extra.put(k, o.opt(k))
             }
             return Settings(
                 injectMode = if (o.str("injectMode", d.injectMode) == "embedded") "embedded" else "external",
@@ -177,7 +174,6 @@ data class Settings(
                 recordBase64 = o.bool("recordBase64", d.recordBase64),
                 recordHex = o.bool("recordHex", d.recordHex),
                 redact = o.bool("redact", d.redact),
-                fuseThreshold = o.int("fuseThreshold", d.fuseThreshold),
                 mcpEnabled = o.bool("mcpEnabled", d.mcpEnabled),
                 mcpPort = o.int("mcpPort", d.mcpPort),
                 mcpLan = o.bool("mcpLan", d.mcpLan),

@@ -75,6 +75,7 @@ class EmbeddedCommandTest {
             RootCommands.listProcesses(),
             RootCommands.listProcessesByName(),
             RootCommands.listProcessesDefault(),
+            RootCommands.crashLogcat(),
             "id",
             "kill 123 2>/dev/null; true",
         )

@@ -2,6 +2,15 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.26] — 2026-12-22
+
+- **彻底移除熔断与基于崩溃的自动注入暂停，只保留详细 CRASH / EXIT 记录**:
+  - **删除 `FusePolicy`**：不再统计连续 attach/load 失败次数或 30 秒内崩溃次数，不再产生 `fused` 状态、`APP_FUSED` 错误、`fuseThreshold` 设置、首页/详情页“已熔断”标签与“恢复熔断”按钮；`TargetWatcher` 不会因历史崩溃跳过自动注入，`RuntimeManager.attach()` 永不被崩溃历史拦截；删除 `clearFuse` 及 MCP `app_clear_fuse` 工具（工具数 52），旧配置中的 `fuseThreshold` 静默忽略。保留现有“自动拉起目标”开关和进程启动/冻结时的普通重试等待，但没有任何基于崩溃次数的冷却或退避。
+  - **原生崩溃信息采集**：`frida_jni.c` 的 `onSessionDetached` 输出完整 JSON：`reason`、`crash`（summary）、`crashPid`、`crashProcessName`、`crashReport`、`crashParameters`（signal/address 等 FridaCrash 参数全部序列化），保留原有字段兼容。
+  - **Kotlin 崩溃/退出审计**：新增 `SessionExit` 纯逻辑构建器；`RuntimeManager` 在所有意外会话结束路径写入记录与引擎日志——Frida detach、watcher 发现进程消失（`watcher_process_gone`）、会话失效（`watcher_session_dead`）。记录类型区分 `CRASH`（`process_terminated` 且 crash summary 非空）和 `EXIT`，包含 detach 原因码/原因名、来源、sessionId、会话存活时长、已加载脚本列表及每个脚本的加载时长/最后错误/最后日志、上一条 lastError、断开时目标进程是否存活、`logcat -d -b crash` 快照（root 白名单命令，尽力采集）等；`CRASH` 记录同时把 crash report 放入 `stack`。字段过长自动截断，保证 `extra` 始终是合法 JSON。
+  - **事件与 UI**：`detached` 事件和 `record` 事件携带 crash/exit 类型、crashRecordId、来源与摘要；记录页类型筛选新增 `CRASH` 与 `EXIT`，关键字搜索同时匹配 `extra`，详情页可直接查看完整 extra/stack；引擎日志输出 `target CRASH` / `session EXIT` 详细行以及截断后的 crash report/logcat。
+  - **测试**：删除 `FusePolicyTest`，新增 `SessionExitTest`（完整 crash 字段、普通退出、connection_terminated 分类、process_gone/session_dead、长文本截断、畸形 JSON、参数截断、原因名枚举）并补充 `RootCommands.crashLogcat()` 白名单测试；Kotlin **161 个测试全部通过**，Flutter **41 个测试全部通过**，`flutter analyze` 无问题，`frida_jni.c` 通过 C 语法检查。版本升至 `0.2.26`（`pubspec.yaml` 0.2.26+28），MCP 工具数 52。
+
 ## [0.2.25] — 2026-12-21
 
 - **修复 Issue #2：失效 Frida 会话不再卡死脚本工具，失败脚本不再堵塞脚本管线，补齐 log_list 游标分页**:

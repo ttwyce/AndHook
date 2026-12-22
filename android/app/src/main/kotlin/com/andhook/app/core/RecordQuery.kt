@@ -118,8 +118,8 @@ object RecordSql {
         n.script?.let { parts.add("script = ?"); args.add(it) }
         n.keyword?.let { kw ->
             val like = "%${escapeLike(kw)}%"
-            parts.add("(class_name LIKE ? ESCAPE '\\' OR method_name LIKE ? ESCAPE '\\' OR field_name LIKE ? ESCAPE '\\' OR sub_type LIKE ? ESCAPE '\\' OR result LIKE ? ESCAPE '\\' OR params LIKE ? ESCAPE '\\')")
-            repeat(6) { args.add(like) }
+            parts.add("(class_name LIKE ? ESCAPE '\\' OR method_name LIKE ? ESCAPE '\\' OR field_name LIKE ? ESCAPE '\\' OR sub_type LIKE ? ESCAPE '\\' OR result LIKE ? ESCAPE '\\' OR params LIKE ? ESCAPE '\\' OR extra LIKE ? ESCAPE '\\')")
+            repeat(7) { args.add(like) }
         }
         n.since?.let { parts.add("time >= ?"); args.add(it.toString()) }
         n.until?.let { parts.add("time <= ?"); args.add(it.toString()) }

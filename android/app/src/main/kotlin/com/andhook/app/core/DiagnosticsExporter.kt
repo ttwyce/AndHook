@@ -36,7 +36,6 @@ object DiagnosticsExporter {
         "recordBase64" to s.recordBase64,
         "recordHex" to s.recordHex,
         "redact" to s.redact,
-        "fuseThreshold" to s.fuseThreshold,
         "mcpEnabled" to s.mcpEnabled,
         "mcpPort" to s.mcpPort,
         "mcpLan" to s.mcpLan,

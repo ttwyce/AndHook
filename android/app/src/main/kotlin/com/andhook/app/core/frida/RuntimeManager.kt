@@ -21,11 +21,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Owns the injection lifecycle per package (DESIGN §3.6, §6.2–§6.6):
  *
- *  - attach / detach / relaunch / clear fuse
+ *  - attach / detach / relaunch
  *  - loads all enabled scripts (user scripts + generated hooks + prelude) into every session
  *  - hot reload on script/hook changes without restarting the target
  *  - routes frida script messages to [RecordSink] / [EngineLog] / [EventBus]
- *  - circuit breaker ([FusePolicy]) + retry backoff bookkeeping
+ *  - records detailed CRASH / EXIT audit records (no fuse / crash-based pause)
  *
  * Mutation methods run on the facade executor; native callbacks (message / detached)
  * are marshalled onto it via [post] before touching state. Public readers are
@@ -41,7 +41,6 @@ class RuntimeManager(
     private val recordSink: RecordSink,
     private val engineLog: EngineLog,
     private val eventBus: EventBus,
-    val fuse: FusePolicy,
     private val settingsProvider: () -> Settings,
     private val generatedSource: (AppConfig) -> String,
     private val post: (() -> Unit) -> Unit,
@@ -56,6 +55,8 @@ class RuntimeManager(
         val createdAt: Long = System.currentTimeMillis(),
     ) {
         val scripts = LinkedHashMap<String, Long>()
+        /** script name -> last successful load timestamp (used for crash attribution). */
+        val scriptLoadedAt = HashMap<String, Long>()
     }
 
     class AppRuntime(val pkg: String) {
@@ -243,49 +244,156 @@ class RuntimeManager(
         val pkg = sessionIndex.remove(sessionId) ?: return
         val rt = runtimes[pkg] ?: return
         val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId } ?: return
+        val exit = recordExitEvent(
+            rt, session, reason, crashJson, SessionExit.SOURCE_FRIDA_DETACH,
+            captureLogcat = reason == REASON_PROCESS_TERMINATED,
+        )
         session.scripts.forEach { (name, sid) ->
             scriptIndex.remove(sid)
             stateOf(pkg, name).loadedPids.remove(session.pid)
         }
         session.scripts.clear()
+        session.scriptLoadedAt.clear()
         rt.sessions.remove(session.pid)
         if (rt.mainPid == session.pid) rt.mainPid = rt.sessions.keys.firstOrNull() ?: 0
         runCatching { engine.detach(sessionId) }
 
-        val crash = runCatching { JSONObject(crashJson).optString("crash", "") }.getOrDefault("")
-        val now = System.currentTimeMillis()
-        val reasonName = detachReasonName(reason)
-        engineLog.warn(
-            "session detached: $pkg pid=${session.pid} reason=$reasonName" + if (crash.isNotBlank()) " crash=$crash" else "",
-            pkg,
-        )
-        eventBus.emit(
-            "detached",
-            mapOf("pkg" to pkg, "pid" to session.pid, "reason" to reason, "reasonName" to reasonName, "crash" to crash),
-        )
-
-        if (isCrashDetach(reason, crash)) {
-            val st = fuse.recordCrash(pkg, now, crash)
-            if (st.fused) {
-                rt.lastError = st.reason
-                engineLog.error("fuse triggered for $pkg: ${st.reason}", pkg)
-                eventBus.emit("fuse", mapOf("pkg" to pkg, "reason" to st.reason))
+        emitExitEvent(pkg, session.pid, reason, exit)
+        if (rt.sessions.isEmpty()) {
+            rt.lastError = if (exit.details.isCrash) {
+                "目标进程崩溃" + if (exit.details.crash.summary.isNotBlank()) "：${exit.details.crash.summary}" else ""
             } else {
-                val cfg = configStore.getAppConfig(pkg)
-                if (settingsProvider().autoRelaunch && cfg?.enabled == true) {
-                    engineLog.info("auto relaunching $pkg after crash", pkg)
-                    runCatching { relaunchInternal(pkg) }.onFailure { engineLog.warn("auto relaunch failed: ${it.message}", pkg) }
+                when {
+                    reason == REASON_PROCESS_TERMINATED -> "目标进程已退出"
+                    reason == REASON_CONNECTION_TERMINATED -> "Frida 连接已断开"
+                    reason == REASON_DEVICE_LOST -> "设备连接已丢失"
+                    reason == REASON_APPLICATION_REQUESTED -> "会话已断开（application_requested）"
+                    reason == REASON_PROCESS_REPLACED -> "目标进程已被替换"
+                    else -> SessionExit.detachReasonName(reason)
                 }
             }
         }
-        if (rt.sessions.isEmpty()) {
-            rt.lastError = when {
-                isCrashDetach(reason, crash) -> "目标进程崩溃" + if (crash.isNotBlank()) "：$crash" else ""
-                reason == REASON_PROCESS_TERMINATED -> "目标进程已退出"
-                else -> reasonName
+        if (exit.details.isCrash) {
+            val cfg = configStore.getAppConfig(pkg)
+            if (settingsProvider().autoRelaunch && cfg?.enabled == true) {
+                engineLog.info("auto relaunching $pkg after crash", pkg)
+                runCatching { relaunchInternal(pkg) }.onFailure { engineLog.warn("auto relaunch failed: ${it.message}", pkg) }
             }
         }
         notifyChanged()
+    }
+
+    private data class ExitRecordResult(val details: SessionExit.ExitDetails, val recordId: Long)
+
+    /** Builds, persists and logs a detailed CRASH/EXIT record. Caller emits events after session cleanup. */
+    private fun recordExitEvent(
+        rt: AppRuntime,
+        session: SessionState,
+        reason: Int,
+        crashJson: String,
+        source: String,
+        captureLogcat: Boolean,
+    ): ExitRecordResult {
+        val now = System.currentTimeMillis()
+        val snapshots = session.scripts.keys.map { name ->
+            val loadedAt = session.scriptLoadedAt[name] ?: session.createdAt
+            val st = scriptStates[rt.pkg]?.get(name)
+            SessionExit.ScriptSnapshot(
+                name = name,
+                loadedAt = loadedAt,
+                ageMs = (now - loadedAt).coerceAtLeast(0L),
+                lastError = st?.lastError.orEmpty(),
+                lastLogLevel = st?.lastLogLevel.orEmpty(),
+                lastLogMessage = st?.lastLogMessage.orEmpty(),
+            )
+        }
+        val logcat = if (captureLogcat) captureCrashLogcat(session.pid) else ""
+        val details = SessionExit.buildRecord(
+            pkg = rt.pkg,
+            pid = session.pid,
+            sessionId = session.sessionId,
+            sessionCreatedAt = session.createdAt,
+            now = now,
+            reason = reason,
+            crashJson = crashJson,
+            source = source,
+            scripts = snapshots,
+            lastError = rt.lastError,
+            targetAlive = isPidAlive(session.pid),
+            logcat = logcat,
+        )
+        val saved = runCatching { recordSink.insert(details.record) }
+            .onFailure { engineLog.warn("failed to persist ${details.type} record for ${rt.pkg}: ${it.message}", rt.pkg) }
+            .getOrNull()
+        val recordId = saved?.id ?: 0L
+        val scriptNames = snapshots.joinToString(",") { it.name }.ifBlank { "(none)" }
+        if (details.isCrash) {
+            val cinfo = details.crash
+            engineLog.error(
+                "target CRASH: ${rt.pkg} pid=${session.pid} session=${session.sessionId} " +
+                    "reason=${details.reasonName} source=$source uptimeMs=${now - session.createdAt} " +
+                    "crashPid=${cinfo.pid} crashProcess=${cinfo.processName.ifBlank { "(unknown)" }} " +
+                    "scripts=[$scriptNames] crash=${cinfo.summary} recordId=$recordId",
+                rt.pkg,
+            )
+            if (cinfo.report.isNotBlank()) {
+                engineLog.error("crash report for ${rt.pkg} pid=${session.pid}:\n${cinfo.report.take(6000)}", rt.pkg)
+            }
+            if (logcat.isNotBlank()) {
+                engineLog.error("crash logcat for ${rt.pkg} pid=${session.pid}:\n${logcat.take(4000)}", rt.pkg)
+            }
+        } else {
+            engineLog.warn(
+                "session EXIT: ${rt.pkg} pid=${session.pid} session=${session.sessionId} " +
+                    "reason=${details.reasonName} source=$source uptimeMs=${now - session.createdAt} " +
+                    "scripts=[$scriptNames] recordId=$recordId",
+                rt.pkg,
+            )
+            if (logcat.isNotBlank()) {
+                engineLog.warn("exit logcat for ${rt.pkg} pid=${session.pid}:\n${logcat.take(4000)}", rt.pkg)
+            }
+        }
+        return ExitRecordResult(details, recordId)
+    }
+
+    private fun emitExitEvent(pkg: String, pid: Int, reason: Int, exit: ExitRecordResult) {
+        val details = exit.details
+        eventBus.emit("record", details.record.toMap())
+        eventBus.emit(
+            "detached",
+            mapOf(
+                "pkg" to pkg, "pid" to pid, "reason" to reason, "reasonName" to details.reasonName,
+                "crash" to details.crash.summary, "type" to details.type, "crashRecordId" to exit.recordId,
+                "source" to details.record.extra.let { runCatching { JSONObject(it).optString("source", "") }.getOrDefault("") },
+            ),
+        )
+    }
+
+    /** Best-effort logcat crash buffer snapshot; failures/timeouts never affect detach handling. */
+    private fun captureCrashLogcat(pid: Int): String {
+        if (pid <= 0 || !su.isRootAvailable()) return ""
+        val r = runCatching { su.run(RootCommands.crashLogcat(), timeoutSec = 2) }.getOrNull() ?: return ""
+        if (!r.ok || r.output.isBlank()) return ""
+        val lines = r.output.lineSequence().map { it.trimEnd() }.filter { it.isNotBlank() }.toList()
+        if (lines.isEmpty()) return ""
+        val hit = lines.indexOfFirst { Regex("\\bpid:\\s*$pid\\b").containsMatchIn(it) }
+        // Only keep crash-buffer entries that can be attributed to this exact pid; never
+        // attach unrelated crashes from other processes to an ordinary exit.
+        if (hit < 0) return ""
+        return lines.drop(hit).take(100).joinToString("\n").take(8_000)
+    }
+
+    private fun isPidAlive(pid: Int): Boolean? {
+        if (pid <= 0) return null
+        if (File("/proc/$pid").exists()) return true
+        if (su.isRootAvailable()) {
+            val r = runCatching { su.run(RootCommands.isAlive(pid), timeoutSec = 1) }.getOrNull()
+            if (r != null) {
+                if (r.ok) return true
+                if (r.exitCode > 0) return false
+            }
+        }
+        return null
     }
 
     // ---- attach / detach ---------------------------------------------------
@@ -293,10 +401,6 @@ class RuntimeManager(
     @Synchronized
     fun attach(pkg: String, reason: String = "manual", onlyPids: Set<Int>? = null): Map<String, Any?> {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
-        val fs = fuse.state(pkg)
-        if (fs.fused) {
-            throw CoreException("APP_FUSED", fs.reason.ifBlank { "应用已熔断" }, "请在应用详情页点击“恢复熔断”后再试")
-        }
         pruneDetachedSessionsLocked(pkg)
         val settings = settingsProvider()
         val cfg = configStore.getAppConfig(pkg)
@@ -387,18 +491,10 @@ class RuntimeManager(
                     engineLog.warn("transient attach failure for $pkg pid=$pid: $msg; will retry", pkg)
                     continue
                 }
-                val st = fuse.recordFailure(pkg, msg, System.currentTimeMillis())
-                if (st.fused) {
-                    rt.lastError = st.reason
-                    engineLog.error("fuse triggered for $pkg: ${st.reason}", pkg)
-                    eventBus.emit("fuse", mapOf("pkg" to pkg, "reason" to st.reason))
-                    break
-                }
             }
         }
 
         if (newSessions > 0) {
-            fuse.recordSuccess(pkg)
             backoffs.remove(pkg)
             lastFrozenLogKey = ""
             rt.lastError = ""
@@ -425,17 +521,15 @@ class RuntimeManager(
             )
             runCatching { onInjectSuccess(pkg, rt.mainPid, rt.scriptCount, reason) }
         } else if (rt.sessions.isEmpty()) {
-            val fused = fuse.isFused(pkg)
             val frozenOnly = frozenSkipped > 0 && (lastError == null || isFrozenError(lastError ?: ""))
             val msg = when {
-                fused -> fuse.state(pkg).reason.ifBlank { "应用已熔断" }
                 lastError != null -> lastError
                 frozenOnly -> "目标进程被系统冻结"
                 else -> "attach failed"
             }
             rt.lastError = msg
             // Publish the failure so the home list can leave the "等待进程" state
-            // and show lastError / fuse instead of staying stale until manual refresh.
+            // and show lastError instead of staying stale until manual refresh.
             notifyChanged()
             if (frozenOnly) {
                 // Keep retrying quickly so opening the app from launcher injects within ~2s.
@@ -443,9 +537,6 @@ class RuntimeManager(
                 throw CoreException("APP_FROZEN", msg, "目标进程处于冻结状态，请将其切到前台或重启应用")
             }
             scheduleBackoff(pkg)
-            if (fused) {
-                throw CoreException("APP_FUSED", msg, "请在应用详情页点击“恢复熔断”后再试")
-            }
             throw CoreException("ATTACH_FAILED", msg, attachHint(msg))
         }
         notifyChanged()
@@ -486,12 +577,13 @@ class RuntimeManager(
     fun pruneDeadSession(pkg: String, sessionId: Long, reason: String) {
         val rt = runtimes[pkg] ?: return
         val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId } ?: return
+        val exit = recordExitEvent(
+            rt, session, REASON_PROCESS_TERMINATED, "{}", SessionExit.SOURCE_WATCHER_PROCESS_GONE,
+            captureLogcat = true,
+        )
         cleanupSession(rt, sessionId, detachNative = true)
         engineLog.warn("pruned dead session: $pkg pid=${session.pid} ($reason)", pkg)
-        eventBus.emit(
-            "detached",
-            mapOf("pkg" to pkg, "pid" to session.pid, "reason" to REASON_PROCESS_TERMINATED, "reasonName" to "process_gone", "crash" to ""),
-        )
+        emitExitEvent(pkg, session.pid, REASON_PROCESS_TERMINATED, exit)
         if (rt.sessions.isEmpty()) rt.lastError = "目标进程已退出"
         notifyChanged()
     }
@@ -562,15 +654,13 @@ class RuntimeManager(
 
     /** Removes a dead Frida session and publishes the state change; caller handles notifyChanged(). */
     private fun dropDeadSessionLocked(rt: AppRuntime, session: SessionState, detail: String, errorText: String) {
+        val exit = recordExitEvent(
+            rt, session, REASON_CONNECTION_TERMINATED, "{}", SessionExit.SOURCE_WATCHER_SESSION_DEAD,
+            captureLogcat = false,
+        )
         cleanupSession(rt, session.sessionId, detachNative = true)
         engineLog.warn("pruned dead session: ${rt.pkg} pid=${session.pid} ($detail)", rt.pkg)
-        eventBus.emit(
-            "detached",
-            mapOf(
-                "pkg" to rt.pkg, "pid" to session.pid, "reason" to REASON_CONNECTION_TERMINATED,
-                "reasonName" to "session_dead", "crash" to "",
-            ),
-        )
+        emitExitEvent(rt.pkg, session.pid, REASON_CONNECTION_TERMINATED, exit)
         if (rt.sessions.isEmpty()) rt.lastError = errorText
     }
 
@@ -634,10 +724,12 @@ class RuntimeManager(
                 runCatching { engine.destroyScript(old) }
                 stateOf(rt.pkg, b.name).loadedPids.remove(session.pid)
             }
+            session.scriptLoadedAt.remove(b.name)
             val now = System.currentTimeMillis()
             try {
                 val sid = engine.loadScript(session.sessionId, b.source, b.name)
                 session.scripts[b.name] = sid
+                session.scriptLoadedAt[b.name] = now
                 scriptIndex[sid] = ScriptRef(rt.pkg, b.name, session.pid)
                 val st = stateOf(rt.pkg, b.name)
                 st.loadedPids.add(session.pid)
@@ -682,6 +774,7 @@ class RuntimeManager(
                     runCatching { engine.destroyScript(old) }
                     stateOf(rt.pkg, name).loadedPids.remove(session.pid)
                 }
+                session.scriptLoadedAt.remove(name)
             }
         }
         return failures
@@ -749,6 +842,7 @@ class RuntimeManager(
                     scriptIndex.remove(sid)
                     runCatching { engine.destroyScript(sid) }
                 }
+                session.scriptLoadedAt.remove(name)
                 stateOf(pkg, name).loadedPids.remove(session.pid)
             }
         }
@@ -764,6 +858,7 @@ class RuntimeManager(
                 scriptIndex.remove(sid)
                 runCatching { engine.destroyScript(sid) }
             }
+            session.scriptLoadedAt.remove(name)
             stateOf(pkg, name).loadedPids.remove(session.pid)
         }
         stateOf(pkg, name).lastError = ""
@@ -859,11 +954,9 @@ class RuntimeManager(
             if (sid >= 0) cleanupSession(rt, sid, detachNative = true)
             rt.lastError = error
             engineLog.error("spawn attach $pkg pid=$pid failed: $error", pkg)
-            fuse.recordFailure(pkg, error, System.currentTimeMillis())
             notifyChanged()
             throw CoreException("ATTACH_FAILED", error, attachHint(error))
         }
-        fuse.recordSuccess(pkg)
         backoffs.remove(pkg)
         rt.lastError = ""
         engineLog.info(
@@ -939,16 +1032,6 @@ class RuntimeManager(
         configStore.saveAppConfig(next)
         onStatusChanged()
         return snapshotMap(pkg)
-    }
-
-    @Synchronized
-    fun clearFuse(pkg: String): Map<String, Any?> {
-        fuse.clear(pkg)
-        runtimes[pkg]?.lastError = ""
-        backoffs.remove(pkg)
-        engineLog.info("fuse cleared for $pkg")
-        notifyChanged()
-        return runtimeMap(pkg)
     }
 
     fun setAppInjectTiming(pkg: String, delaySec: Int, processFilter: String): Map<String, Any?> {
@@ -1319,15 +1402,12 @@ class RuntimeManager(
 
     private fun buildRuntimeMap(pkg: String): Map<String, Any?> {
         val rt = runtimes[pkg]
-        val fs = fuse.state(pkg)
         return mapOf(
             "pkg" to pkg,
             "pid" to (rt?.mainPid ?: 0),
             "injected" to (rt?.injected == true),
             "scriptCount" to (rt?.scriptCount ?: 0),
             "loadedScripts" to (rt?.loadedScripts ?: emptyList<String>()),
-            "fuse" to fs.fused,
-            "fuseReason" to fs.reason,
             "lastError" to (rt?.lastError ?: ""),
             "mainArtLikely" to (rt?.mainArtLikely != false),
             "sessions" to (rt?.sessions?.values?.map {
@@ -1342,8 +1422,6 @@ class RuntimeManager(
         "injected" to false,
         "scriptCount" to 0,
         "loadedScripts" to emptyList<String>(),
-        "fuse" to false,
-        "fuseReason" to "",
         "lastError" to "",
         "mainArtLikely" to true,
         "sessions" to emptyList<Any>(),
@@ -1358,7 +1436,6 @@ class RuntimeManager(
         val rtMap = LinkedHashMap<String, Map<String, Any?>>()
         val pkgs = LinkedHashSet<String>()
         pkgs.addAll(runtimes.keys)
-        for ((pkg, st) in fuse.snapshot()) if (st.fused) pkgs.add(pkg)
         for (pkg in pkgs) rtMap[pkg] = buildRuntimeMap(pkg)
         val scriptMap = HashMap<String, Map<String, Map<String, Any?>>>()
         for ((pkg, states) in scriptStates) {
@@ -1439,7 +1516,6 @@ class RuntimeManager(
     fun runtimesMap(): List<Map<String, Any?>> {
         val pkgs = LinkedHashSet<String>()
         pkgs.addAll(runtimes.keys)
-        for ((pkg, st) in fuse.snapshot()) if (st.fused) pkgs.add(pkg)
         configStore.listAppConfigs().filter { it.enabled }.forEach { pkgs.add(it.pkg) }
         return pkgs.map { runtimeMap(it) }
     }
@@ -1696,17 +1772,9 @@ class RuntimeManager(
                 m.contains("device lost")
         }
 
-        fun isCrashDetach(reason: Int, crash: String): Boolean =
-            reason == REASON_PROCESS_TERMINATED && crash.isNotBlank()
+        fun isCrashDetach(reason: Int, crash: String): Boolean = SessionExit.isCrashDetach(reason, crash)
 
-        fun detachReasonName(reason: Int): String = when (reason) {
-            REASON_APPLICATION_REQUESTED -> "application_requested"
-            REASON_PROCESS_REPLACED -> "process_replaced"
-            REASON_PROCESS_TERMINATED -> "process_terminated"
-            REASON_CONNECTION_TERMINATED -> "connection_terminated"
-            REASON_DEVICE_LOST -> "device_lost"
-            else -> "unknown($reason)"
-        }
+        fun detachReasonName(reason: Int): String = SessionExit.detachReasonName(reason)
 
         /** Repeated taps / queued UI requests within this window collapse into one relaunch. */
         const val RELAUNCH_COALESCE_MS = 1_500L
@@ -1726,8 +1794,7 @@ class RuntimeManager(
 
         /**
          * Failures caused by a target that is still starting, frozen by the OS or dying
-         * between process enumeration and attach. These must retry via backoff rather
-         * than counting towards the circuit breaker.
+         * between process enumeration and attach. These are retried on the next watcher tick.
          */
         fun isTransientAttachError(message: String): Boolean {
             val m = message.lowercase()

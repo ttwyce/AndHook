@@ -63,7 +63,6 @@ class _FakeBridge implements CoreBridge {
             'injected': true,
             'pid': 4321,
             'scriptCount': 2,
-            'fuse': false,
           },
           {
             'pkg': 'com.other.two',
@@ -76,7 +75,6 @@ class _FakeBridge implements CoreBridge {
             'injected': false,
             'pid': 0,
             'scriptCount': 0,
-            'fuse': true,
           },
         ];
         return {'apps': reverseApps ? apps.reversed.toList() : apps};
@@ -99,7 +97,7 @@ class _FakeBridge implements CoreBridge {
             'processFilter': 'com.demo.one:push',
             'autoDexDump': false,
           },
-          'runtime': {'injected': false, 'pid': 0, 'fuse': false, 'lastError': ''},
+          'runtime': {'injected': false, 'pid': 0, 'lastError': ''},
         };
       case 'hookList':
         return {'hooks': []};
@@ -314,7 +312,6 @@ void main() {
     expect(find.textContaining('Root 已激活 · Magisk'), findsOneWidget);
     expect(find.byType(Switch), findsNWidgets(2));
     expect(find.textContaining('pid 4321'), findsOneWidget);
-    expect(find.text('已熔断'), findsWidgets);
 
     // search filter
     await tester.enterText(find.byType(TextField).first, 'other');

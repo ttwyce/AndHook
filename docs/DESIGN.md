@@ -1,6 +1,6 @@
 # AndHook 设计文档（Flutter）
 
-> 版本 v0.2 · 2026-12-21
+> 版本 v0.2.26 · 2026-12-21
 > 参考产品：SimpleHook（Xposed 模块，配置驱动 Java Hook + 记录 + 扩展 + 导出）
 > 定位：Android 上的 **Frida 能力管理器** —— 配置化 Hook + Frida 脚本管理 + 双注入源 + 持久化 + **内置 MCP 控制面**
 
@@ -14,7 +14,7 @@
    - Native Hook（Frida 脚本，抖音 `libsscronet` 这类 Java 层够不着的）
    - 多 Frida 脚本仓库，可开关、可热重载、带实时日志
    - 双注入源：**外接**已有 frida-server（如 florida-zygisk 8848） / **内置**自带 frida-server 一键启停
-3. **持久化**：装一次长期生效 —— 开机自启、目标重启自动重挂、失败熔断保护。
+3. **持久化 + 可观察性**：装一次长期生效 —— 开机自启、目标重启自动重挂；钩子目标崩溃是常态，不熔断，只记录详细 CRASH/EXIT 审计。
 4. **UI 技术栈**：Flutter（Dart）；Android 原生层 Kotlin + JNI 调 frida-core；构建统一走 GitHub Actions。
 5. **内置 MCP 控制面（一等公民）**：App 自带 MCP Server（streamable HTTP，默认 `127.0.0.1:18082/mcp`，Bearer Token 鉴权），对外暴露 30+ 工具，供 Operit/AI 客户端直接驱动：查状态、开关 App、导入/启用脚本、读日志/记录、抓包式查询、导出。与 UI 共用同一套 API，能力完全对等。
 
@@ -34,7 +34,7 @@
 ```
 AndHook
 ├─ 首页 Home
-│   ├─ 顶部状态卡：注入源模式 · server 状态/版本 · 已注入数 · 熔断告警
+│   ├─ 顶部状态卡：注入源模式 · server 状态/版本 · 已注入数 · 告警
 │   ├─ 应用列表（搜索 / 过滤：已配置 / 有脚本 / 运行中）
 │   │   每个 App：图标 · 名称 · 包名 · 版本 · 总开关 · 配置数 · 脚本数 · 运行状态
 │   └─ FAB：添加应用（从已安装列表选）
@@ -54,7 +54,7 @@ AndHook
 ├─ Smali 转配置
 ├─ 设置 Settings
 │   ├─ 注入源：外接（host/port） / 内置（启停开关、端口、状态）
-│   ├─ 行为：开机自启 / 自动重挂 / 自动拉起目标 / 熔断阈值
+│   ├─ 行为：开机自启 / 自动重挂 / 自动拉起目标
 │   ├─ 脚本：prelude(Java bridge) 开关 / 脚本目录
 │   ├─ 记录：上限 / 堆栈 / Base64 / Hex / 脱敏
 │   └─ 外观：主题 / 语言 / 关于
@@ -197,9 +197,9 @@ AndHook
 | 发现 | 轮询 `/proc/*/cmdline`（1s 间隔，仅当有启用 App）；匹配包名 / `pkg:sub`（可配子进程） |
 | 冻结处理 | 读 `/proc/<pid>/cgroup` 判断 cgroup freezer；冻结则跳过（可选：自动拉起目标） |
 | attach | 走 `frida_device.attach(pid)`；失败重试退避：1s → 2s → 5s → 10s |
-| 熔断 | 连续 3 次 attach/load 失败，或目标 30s 内崩溃 ≥2 次 → 暂停该 App，UI 红点 + 原因；手动"恢复"解除 |
+| 崩溃 / 退出审计 | 会话意外断开时写入 `CRASH` 或 `EXIT` 记录：Frida detach 原因、crash summary/report/pid/process/parameters、存活时长、已加载脚本与最后错误、logcat crash 快照；不熔断、不因崩溃暂停注入 |
 | 目标重启 | 新 pid 出现 → 重新 attach + 装载脚本 |
-| 手动操作 | 详情页按钮：强制 Attach / Detach / 重启 App / 恢复熔断 |
+| 手动操作 | 详情页按钮：强制 Attach / Detach / 重启 App |
 
 ### 3.7 记录系统
 
@@ -247,7 +247,7 @@ Record {
 ### 3.9 设置
 
 - 注入源：外接（host/port，默认 `127.0.0.1:8848`）/ 内置（开关、端口 27042）
-- 行为：开机自启、自动重挂、自动拉起、熔断阈值
+- 行为：开机自启、自动重挂、自动拉起
 - 脚本：prelude 开关、脚本目录、默认模板
 - 记录：每包上限、堆栈开关、Base64/Hex 开关、脱敏开关
 - 外观：主题（跟随系统/浅/深）、语言（中文/英文）
@@ -275,7 +275,7 @@ Record {
 │  HookCoreService ── Foreground Service（START_STICKY，常驻）             │
 │   ├─ FridaEngine      JNI → libfrida-core.so（会话/脚本/消息回调）        │
 │   ├─ ServerManager    外接连接 / 内置 frida-server 启停 + 看门狗          │
-│   ├─ TargetWatcher    /proc 轮询、freezer 检查、attach 重试、熔断         │
+│   ├─ TargetWatcher    /proc 轮询、freezer 检查、attach 重试             │
 │   ├─ ScriptManager    脚本读写、prelude、多脚本装载/热重载               │
 │   ├─ RecordSink       SQLite 写入、环形清理、查询                       │
 │   ├─ ConfigStore      配置读写（JSON 文件，Dart 同 schema）              │
@@ -381,7 +381,7 @@ Record {
 
 | 方法 | 参数 | 返回 |
 |---|---|---|
-| `getStatus` | — | `{injectMode, server:{connected, version, host, port}, apps:[{pkg, pid, injected, scriptCount, fuse, lastError}]}` |
+| `getStatus` | — | `{injectMode, server:{connected, version, host, port}, apps:[{pkg, pid, injected, scriptCount, lastError}]}` |
 | `setInjectMode` | `{mode, host, port}` | `{ok}` |
 | `testConnection` | `{host, port}` | `{ok, version}` |
 | `startEmbedded` / `stopEmbedded` | — | `{ok, pid, version}` |
@@ -404,7 +404,7 @@ Record {
 { "type": "log",     "data": { "pkg", "script", "level", "payload", "ts" } }
 { "type": "detached","data": { "pkg", "pid", "reason" } }
 { "type": "error",   "data": { "pkg", "message" } }
-{ "type": "fuse",    "data": { "pkg", "reason" } }
+{ "type": "detached", "data": { "pkg", "pid", "reason", "reasonName", "crash", "type", "crashRecordId" } }
 ```
 
 **可选 HTTP API**（本地 `127.0.0.1:18082`，供 MCP/自动化，二期）
@@ -466,7 +466,7 @@ Record {
 2. **有界返回**：分页/限长（`limit` 默认 20、最大 100；正文按 offset/limit 分块），**不返回全量 blob**
 3. **非幂等操作有回执**：`attach`/`spawn`/`relaunch`/`importScript` 明确返回 `{ok, code, message, ...}`；`app_setSwitch` 等有幂等语义
 4. **可观测**：所有写操作回传后状态（如 `attach` 后附带 `pid/sessionCount/loadedScripts`）
-5. **失败可解释**：返回 `error.code`（如 `SERVER_OFFLINE`/`ATTACH_FAILED`/`FROZEN`/`FUSED`/`SCRIPT_SYNTAX`）+ `message`
+5. **失败可解释**：返回 `error.code`（如 `SERVER_OFFLINE`/`ATTACH_FAILED`/`FROZEN`/`SCRIPT_SYNTAX`）+ `message`
 6. **安全**：只监听 loopback（默认）；Bearer token；不提供"执行任意 shell"工具；`su` 命令只走内置白名单
 
 ### 5.3 工具清单（Tool Surface）
@@ -477,7 +477,7 @@ Record {
 
 | 工具 | 入参 | 返回 |
 |---|---|---|
-| `server_status` | — | 服务/引擎版本、injectMode、server 连接状态与版本、frida-core 版本、已注入 App 列表、熔断列表、MCP 版本 |
+| `server_status` | — | 服务/引擎版本、injectMode、server 连接状态与版本、frida-core 版本、已注入 App 列表、MCP 版本 |
 | `server_start` | `{mode?, host?, port?}` | 切换/启动注入源并连接 |
 | `server_stop` | — | 断开 server，detach 全部 |
 | `embedded_status` | — | 内置 frida-server 状态/pid/端口/版本 |
@@ -489,13 +489,12 @@ Record {
 | 工具 | 入参 | 返回 |
 |---|---|---|
 | `app_list` | `{query?, onlyConfigured?, limit?, offset?}` | 已安装应用（名称/包名/版本/是否配置/运行状态/pid） |
-| `app_get` | `{pkg}` | 单个 AppConfig + 运行状态 + 熔断信息 |
+| `app_get` | `{pkg}` | 单个 AppConfig + 运行状态 |
 | `app_set_enabled` | `{pkg, enabled}` | 总开关（开启即触发 attach；关闭 detach + 卸载脚本） |
 | `app_set_auto_attach` | `{pkg, enabled}` | 自动重挂开关 |
 | `app_attach` | `{pkg}` | 立即 attach（返回 pid/session） |
 | `app_detach` | `{pkg}` | 立即 detach |
 | `app_relaunch` | `{pkg}` | force-stop + 拉起（需 root/SU） |
-| `app_clear_fuse` | `{pkg}` | 解除熔断并重试 |
 
 #### C. Frida 脚本仓库（7）
 
@@ -664,11 +663,15 @@ Watcher 1s：/proc/*/cmdline 匹配 pkg
 开关 OFF → kill $(cat pid) → 清理
 ```
 
-### 6.6 熔断
+### 6.6 崩溃 / 退出审计（无熔断）
 ```
-失败计数 >=3 或 30s 内崩溃 >=2 → fuse[pkg]=true
-→ 停止对该包 attach/load → EventChannel fuse → UI 红点 + 原因
-→ 用户点"恢复" → 清零 → 重新尝试
+Frida session detached / watcher process_gone / session_dead
+→ 记录 CRASH（process_terminated + 非空 crash summary）或 EXIT
+→ extra: reason/reasonName/source/crash summary/report/pid/process/parameters/
+         sessionUptimeMs/scripts(loadedAt, ageMs, lastError, lastLog)/
+         targetAliveAtDetach/logcat
+→ 写 RecordSink(CRASH/EXIT) + EngineLog；EventChannel record/detached
+→ 不计数、不熔断、不暂停自动注入
 ```
 
 ### 6.7 记录写入
@@ -747,7 +750,7 @@ params == ""       → m.overload()（无参）
 | 电池优化 | 引导用户加白名单（`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 提示） |
 | root 开机脚本（可选） | 用户手动开启：`/data/adb/service.d/99-andhook.sh` 仅启动内置 server；App 侧服务仍由 BootReceiver 拉起 |
 | 目标重启 | Watcher 自动 attach |
-| 熔断 | 防止无限崩溃循环 |
+| 崩溃/退出记录 | 记录真实崩溃与退出原因，快速定位反调试或脚本问题 |
 
 ---
 
@@ -770,7 +773,7 @@ params == ""       → m.overload()（无参）
 | 启动/attach 耗时 | attach < 1.5s；脚本 load < 500ms |
 | Watcher 开销 | 轮询间隔 1s，CPU < 1% |
 | 兼容 | Android 8–16（minSdk 26，targetSdk 36），arm64-v8a（首版仅 arm64） |
-| 稳定性 | 单脚本异常不影响其它；引擎崩溃自重启；目标崩溃时熔断 |
+| 稳定性 | 单脚本异常不影响其它；引擎崩溃自重启；目标崩溃时记录而不熔断 |
 | 体积 | APK < 40 MB（flutter engine + frida-core + assets frida-server ~10MB） |
 | 可观测 | 引擎日志（attach/load/error/崩溃）本地文件 + UI |
 
@@ -867,7 +870,7 @@ jobs:
 | **M5 MCP 控制面（核心）** | Kotlin `McpServer`（streamable-http + Bearer）+ `tools/list`/`tools/call` + 工具集 A/B/C/F/H（状态、应用、脚本、记录、配置导出）+ 设置页 MCP 面板（端口/token/复制接入配置/启停）+ 调用审计 | Operit 导入 `http://127.0.0.1:18082/mcp` 后，能 `server_status`、`app_list`、`script_import`、`script_set_enabled`、`record_list`，与 UI 状态实时同步 |
 | **M6 HookConfig** | 模型 + 编辑表单 + Smali 解析 + JS 生成器 + 执行 + MCP `hook_*` | mode 0/1/2/5~9 生效；MCP 可增删改配置 |
 | **M7 扩展** | ExtensionConfig 模型 + 扩展页 + 子集实现 + MCP `extension_*` | 摘要/Cipher/弹窗/签名等能记录 |
-| **M8 持久化** | BootReceiver、自动重挂、熔断、省电引导 | 重启后自动注入；崩溃自动熔断 |
+| **M8 持久化** | BootReceiver、自动重挂、崩溃/退出审计、省电引导 | 重启后自动注入；崩溃原因可追溯 |
 | **M9 工具与抓包** | DEX 浏览器、导入导出、Frida 脚本导出；MCP `net_capture_*`/`net_*`（可选） | 导出可用；抓包最小闭环 |
 | **M10 打磨** | 悬浮窗、主题、i18n、README、MCP 工具文档；可选 zygisk gadget 注入 | — |
 
@@ -879,7 +882,7 @@ jobs:
 | Android 16 后台限制/悬浮窗限制 | 前台服务 + 用户引导授权 |
 | su 授权失败/被拒 | 明确错误提示；无 root 时仅外接模式可用（不行，内置需要 su） |
 | 与已装 hook 框架冲突（算法助手 Pro/jshook/florida） | 启动时探测并警告；建议停用其它注入 |
-| 脚本导致目标崩溃（如 tp-io 线程 SIGSEGV） | 熔断 + 脚本错误隔离；脚本规范（attach+onLeave，不 replace） |
+| 脚本导致目标崩溃（如 tp-io 线程 SIGSEGV） | CRASH 记录定位崩溃前脚本；脚本错误隔离；脚本规范（attach+onLeave，不 replace） |
 | 记录数据爆炸 | 每包上限 + 环形删除 + 可关闭堆栈/Base64 |
 | ARM64 PAC/BTI | 脚本规范文档 + 生成器不用 `Interceptor.replace` 入口 |
 | frida-java-bridge 体积 | prelude 只在有 Java Hook 时加载 |
@@ -923,7 +926,7 @@ jobs:
 | Native Hook | ❌ | ✅（Frida） |
 | Frida 脚本管理 | ❌（仅导出） | ✅ 多脚本仓库 + 热重载 + 日志 |
 | 注入源 | LSPosed 框架 | 外接 frida-server / 内置 frida-server |
-| 持久化 | 框架作用域 + 重启目标 | + 自动重挂 + 熔断 + 开机自启 |
+| 持久化 | 框架作用域 + 重启目标 | + 自动重挂 + 崩溃/退出审计 + 开机自启 |
 | UI 技术 | Kotlin + Compose | **Flutter** |
 | MCP 控制面 | ❌ | ✅ 内置 streamable-http，约 42 个工具 |
 | AI/自动化驱动 | ❌ | ✅ Operit 等 MCP 客户端直连 |

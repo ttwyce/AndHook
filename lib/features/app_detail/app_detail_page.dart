@@ -287,11 +287,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
         await _loadCore(silent: true);
       });
 
-  Future<void> _clearFuse() => _runAction('clearFuse', () async {
-        await _invoke('appClearFuse', {'pkg': pkg});
-        await _loadCore(silent: true);
-      });
-
   Future<void> _setAutoAttach(bool v) async {
     const key = 'autoAttach';
     if (_pendingControls.contains(key)) return;
@@ -724,7 +719,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
     final cfg = asMap(_detail['config']);
     final rt = asMap(_detail['runtime']);
     final injected = rt['injected'] == true || _detail['injected'] == true;
-    final fuse = rt['fuse'] == true;
     final lastError = '${rt['lastError'] ?? ''}';
     final pid = (rt['pid'] is int) ? rt['pid'] as int : 0;
     final delaySec = cfg['injectDelaySec'] is num ? (cfg['injectDelaySec'] as num).toInt() : 0;
@@ -744,7 +738,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
             if (delaySec > 0) Pill(label: '延迟 ${delaySec}s', color: scheme.tertiary, icon: Icons.timer_outlined),
             if (processFilter.isNotEmpty) Pill(label: '仅进程 ${_shortText(processFilter)}', color: scheme.secondary, icon: Icons.filter_alt_outlined),
             if (cfg['autoDexDump'] == true) Pill(label: '自动脱壳', color: scheme.primary, icon: Icons.auto_fix_high),
-            if (fuse) const Pill(label: '已熔断', color: Colors.red, icon: Icons.warning_amber),
             ActionChip(
               avatar: const Icon(Icons.schedule, size: 16),
               label: const Text('注入时机', style: TextStyle(fontSize: 12)),
@@ -761,11 +754,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
             ),
             if (_detail['installed'] != true) Pill(label: s.t('未安装', 'Missing'), color: Colors.orange),
           ]),
-          if (fuse && '${rt['fuseReason'] ?? ''}'.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text('熔断原因：${rt['fuseReason']}', style: TextStyle(color: scheme.error, fontSize: 12)),
-            ),
           if (lastError.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 4),
@@ -816,14 +804,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
                 label: Text(_action == 'relaunch' ? '重启中…' : s.relaunch),
                 onPressed: _action != null ? null : _relaunch,
               ),
-              if (fuse) ...[
-                const SizedBox(width: 6),
-                OutlinedButton.icon(
-                  icon: _actionIcon('clearFuse', Icons.healing),
-                  label: Text(s.clearFuse),
-                  onPressed: _action != null ? null : _clearFuse,
-                ),
-              ],
               const SizedBox(width: 6),
               OutlinedButton.icon(
                 icon: _pendingControls.contains('autoAttach')

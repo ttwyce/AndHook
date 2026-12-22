@@ -20,7 +20,6 @@ class Settings {
     required this.recordBase64,
     required this.recordHex,
     required this.redact,
-    required this.fuseThreshold,
     required this.mcpEnabled,
     required this.mcpPort,
     required this.mcpLan,
@@ -49,7 +48,6 @@ class Settings {
   final bool recordBase64;
   final bool recordHex;
   final bool redact;
-  final int fuseThreshold;
   final bool mcpEnabled;
   final int mcpPort;
   final bool mcpLan;
@@ -76,7 +74,6 @@ class Settings {
         recordBase64: false,
         recordHex: false,
         redact: false,
-        fuseThreshold: 3,
         mcpEnabled: false,
         mcpPort: 18082,
         mcpLan: false,
@@ -88,7 +85,7 @@ class Settings {
   static const _known = <String>{
     'injectMode', 'host', 'port', 'embeddedPort', 'autostart', 'autoAttach',
     'autoRelaunch', 'spawnRelaunch', 'autoAttachSubprocess', 'autoDexDumpDefault', 'prelude', 'notifyOnInjectSuccess', 'backGuard', 'maxRecordsMb',
-    'recordStack', 'recordBase64', 'recordHex', 'redact', 'fuseThreshold',
+    'recordStack', 'recordBase64', 'recordHex', 'redact',
     'mcpEnabled', 'mcpPort', 'mcpLan', 'mcpToken', 'theme', 'locale',
   };
 
@@ -96,7 +93,7 @@ class Settings {
     final d = Settings.defaults();
     final extra = <String, dynamic>{};
     json.forEach((k, v) {
-      if (!_known.contains(k)) extra[k] = v;
+      if (!_known.contains(k) && k != 'fuseThreshold') extra[k] = v;
     });
     String mode = _str(json['injectMode'], d.injectMode);
     if (mode != 'external' && mode != 'embedded') mode = 'external';
@@ -123,7 +120,6 @@ class Settings {
       recordBase64: _bool(json['recordBase64'], d.recordBase64),
       recordHex: _bool(json['recordHex'], d.recordHex),
       redact: _bool(json['redact'], d.redact),
-      fuseThreshold: _int(json['fuseThreshold'], d.fuseThreshold),
       mcpEnabled: _bool(json['mcpEnabled'], d.mcpEnabled),
       mcpPort: _int(json['mcpPort'], d.mcpPort),
       mcpLan: _bool(json['mcpLan'], d.mcpLan),
@@ -154,7 +150,6 @@ class Settings {
         'recordBase64': recordBase64,
         'recordHex': recordHex,
         'redact': redact,
-        'fuseThreshold': fuseThreshold,
         'mcpEnabled': mcpEnabled,
         'mcpPort': mcpPort,
         'mcpLan': mcpLan,
@@ -182,7 +177,6 @@ class Settings {
     bool? recordBase64,
     bool? recordHex,
     bool? redact,
-    int? fuseThreshold,
     bool? mcpEnabled,
     int? mcpPort,
     bool? mcpLan,
@@ -209,7 +203,6 @@ class Settings {
         recordBase64: recordBase64 ?? this.recordBase64,
         recordHex: recordHex ?? this.recordHex,
         redact: redact ?? this.redact,
-        fuseThreshold: fuseThreshold ?? this.fuseThreshold,
         mcpEnabled: mcpEnabled ?? this.mcpEnabled,
         mcpPort: mcpPort ?? this.mcpPort,
         mcpLan: mcpLan ?? this.mcpLan,

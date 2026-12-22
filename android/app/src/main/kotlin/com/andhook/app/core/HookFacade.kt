@@ -7,7 +7,6 @@ import android.net.Uri
 import com.andhook.app.core.frida.AppRepository
 import com.andhook.app.core.frida.FridaEngine
 import com.andhook.app.core.frida.FridaCompat
-import com.andhook.app.core.frida.FusePolicy
 import com.andhook.app.core.frida.JsSyntaxCheck
 import com.andhook.app.core.frida.RootCommands
 import com.andhook.app.core.frida.ProcessMatch
@@ -69,7 +68,6 @@ class HookFacade(private val context: Context) {
     val appRepo = AppRepository(appContext)
     val scriptManager = ScriptManager(filesDir, appContext.assets)
     val recordSink = RecordSink(appContext) { settings.maxRecordsMb.toLong() * 1024L * 1024L }
-    val fuse = FusePolicy(threshold = settings.fuseThreshold)
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "andhook-facade").apply { isDaemon = true }
@@ -116,7 +114,6 @@ class HookFacade(private val context: Context) {
         recordSink = recordSink,
         engineLog = engineLog,
         eventBus = eventBus,
-        fuse = fuse,
         settingsProvider = { settings },
         generatedSource = generatedSource,
         post = { r -> callbackExecutor.execute(r) },
@@ -141,7 +138,6 @@ class HookFacade(private val context: Context) {
     val watcher = TargetWatcher(
         runtime = runtime,
         server = serverManager,
-        fuse = fuse,
         settingsProvider = { settings },
         post = { r -> watcherExecutor.execute(r) },
         log = { msg -> engineLog.warn(msg) },
@@ -376,7 +372,6 @@ class HookFacade(private val context: Context) {
         "appAttach", "attach" -> runtime.attach(a.str("pkg"), "manual")
         "appDetach", "detach" -> runtime.detach(a.str("pkg"), "manual")
         "appRelaunch", "relaunch" -> runtime.relaunch(a.str("pkg"))
-        "appClearFuse" -> runtime.clearFuse(a.str("pkg"))
         "appPid" -> appPid(a.str("pkg"))
 
         // ---- hook configs (M6) ------------------------------------------
@@ -561,7 +556,6 @@ class HookFacade(private val context: Context) {
         val next = Settings.fromJson(merged).normalized()
         if (next.mcpToken.isBlank()) next.mcpToken = prev.mcpToken
         settings = configStore.saveSettings(next)
-        fuse.threshold = next.fuseThreshold
         engineLog.info("settings updated")
         val endpointChanged = prev.injectMode != next.injectMode ||
             prev.host != next.host ||
@@ -615,8 +609,6 @@ class HookFacade(private val context: Context) {
         put("injected", rt["injected"])
         put("pid", rt["pid"])
         put("scriptCount", rt["scriptCount"])
-        put("fuse", rt["fuse"])
-        put("fuseReason", rt["fuseReason"])
         put("lastError", rt["lastError"])
         if (missing) put("missing", true)
     }

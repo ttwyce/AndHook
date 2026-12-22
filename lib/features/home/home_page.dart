@@ -40,7 +40,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     _load();
     _sub = ref.read(bridgeProvider).events.listen((ev) {
       final t = ev['type'];
-      if (t == 'status' || t == 'app_changed' || t == 'detached' || t == 'fuse') {
+      if (t == 'status' || t == 'app_changed' || t == 'detached' || t == 'record') {
         _debounce?.cancel();
         _debounce = Timer(const Duration(milliseconds: 500), () {
           if (!mounted) return;
@@ -450,7 +450,6 @@ class _HomePageState extends ConsumerState<HomePage> {
                 Wrap(spacing: 4, runSpacing: 2, children: [
                   if (a.injected) Pill(label: '${s.injected}${a.pid > 0 ? ' pid ${a.pid}' : ''}', color: Colors.green, icon: Icons.bolt),
                   if (a.injected && a.scriptCount > 0) Pill(label: '${a.scriptCount} scripts', color: scheme.primary),
-                  if (a.fuse) const Pill(label: '已熔断', color: Colors.red, icon: Icons.warning_amber),
                   if (a.enabled && !a.injected)
                     Pill(
                       label: _waitingLabel(s, a, status, settings),

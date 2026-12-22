@@ -95,7 +95,7 @@ class TargetMatchTest {
     }
 
     @Test
-    fun transientAttachFailuresDoNotTripTheFuse() {
+    fun transientAttachErrorsAreClassified() {
         assertTrue(RuntimeManager.isTransientAttachError("Timeout was reached"))
         assertTrue(RuntimeManager.isTransientAttachError("attach timed out after 5s"))
         assertTrue(RuntimeManager.isTransientAttachError("Unable to attach to process frozen by the cgroup freezer"))

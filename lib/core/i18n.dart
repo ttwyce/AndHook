@@ -25,7 +25,6 @@ class S {
   String get running => t('运行中', 'Running');
   String get injected => t('已注入', 'Injected');
   String get notRunning => t('未运行', 'Not running');
-  String get fused => t('已熔断', 'Fused');
   String get refresh => t('刷新', 'Refresh');
 
   // Status card
@@ -57,7 +56,6 @@ class S {
   String get attach => t('强制 Attach', 'Attach');
   String get detach => t('Detach', 'Detach');
   String get relaunch => t('重启应用', 'Relaunch');
-  String get clearFuse => t('恢复熔断', 'Clear fuse');
   String get save => t('保存', 'Save');
   String get cancel => t('取消', 'Cancel');
   String get delete => t('删除', 'Delete');
@@ -123,7 +121,6 @@ class S {
   String get themeDark => t('深色', 'Dark');
   String get chinese => t('中文', '中文');
   String get english => t('English', 'English');
-  String get fuseThreshold => t('熔断阈值（连续失败次数）', 'Fuse threshold (failures)');
   String get mcpCopyConfig => t('复制接入配置', 'Copy client config');
   String get mcpRunning => t('运行中', 'Running');
   String get mcpStopped => t('已停止', 'Stopped');
