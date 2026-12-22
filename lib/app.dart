@@ -23,7 +23,12 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(path: '/settings', builder: (c, s) => const HomeShell(tab: 3)),
       GoRoute(
         path: '/app/:pkg',
-        builder: (c, s) => AppDetailPage(pkg: s.pathParameters['pkg'] ?? ''),
+        builder: (c, s) => AppDetailPage(
+          pkg: s.pathParameters['pkg'] ?? '',
+          initialTab: int.tryParse(s.uri.queryParameters['tab'] ?? '') ?? 0,
+          initialLogScript: s.uri.queryParameters['script'] ?? '',
+          initialCrashRecordId: int.tryParse(s.uri.queryParameters['crashRecordId'] ?? '') ?? 0,
+        ),
       ),
       GoRoute(
         path: '/app/:pkg/hook',

@@ -67,7 +67,7 @@ class FacadeLanes(
             "appList", "appGet", "appPid",
             "hookList", "hookGet", "hookExportJs",
             "extensionGet", "extensionOptions",
-            "listScripts", "scriptGet", "scriptCheck", "scriptStatus", "scriptTemplates", "scriptLogs",
+            "listScripts", "scriptOverview", "scriptGet", "scriptCheck", "scriptStatus", "scriptTemplates", "scriptLogs",
             "getRecords", "recordList", "recordGet", "recordStats", "recordExport",
             "logList", "logSessions", "logExport", "getEngineLogs",
             "dexFiles", "dexParse", "dexDumpProfiles", "dexDumpList", "dexDumpParse", "smaliParse",

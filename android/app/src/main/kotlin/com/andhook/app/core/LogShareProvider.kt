@@ -18,7 +18,8 @@ class LogShareProvider : ContentProvider() {
         val segments = uri.pathSegments
         val isDex = segments.size == 2 && segments[0] == "dex"
         val isLogExport = segments.size == 2 && segments[0] == "logs"
-        val name = if (isDex || isLogExport) segments[1] else (uri.lastPathSegment ?: throw FileNotFoundException("missing file name"))
+        val isRecordExport = segments.size == 2 && segments[0] == "records"
+        val name = if (isDex || isLogExport || isRecordExport) segments[1] else (uri.lastPathSegment ?: throw FileNotFoundException("missing file name"))
         if (name.isEmpty() || name.contains('/') || name.contains("..")) {
             throw FileNotFoundException("invalid file name")
         }
@@ -26,6 +27,7 @@ class LogShareProvider : ContentProvider() {
         val dir = when {
             isDex -> File(ctx.cacheDir, "dump_export")
             isLogExport -> File(ctx.cacheDir, "log_exports")
+            isRecordExport -> File(ctx.cacheDir, "record_exports")
             else -> File(ctx.cacheDir, "diagnostics")
         }
         val file = File(dir, name)
@@ -44,6 +46,7 @@ class LogShareProvider : ContentProvider() {
             uri.pathSegments.firstOrNull() == "dex" && name.endsWith(".zip") -> "application/zip"
             uri.pathSegments.firstOrNull() == "dex" -> "application/octet-stream"
             name.endsWith(".jsonl") -> "application/x-ndjson"
+            name.endsWith(".json") -> "application/json"
             else -> "text/plain"
         }
     }

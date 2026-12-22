@@ -16,8 +16,17 @@ import '../records/record_detail.dart';
 import '../logs/session_logs_tab.dart';
 
 class AppDetailPage extends ConsumerStatefulWidget {
-  const AppDetailPage({super.key, required this.pkg});
+  const AppDetailPage({
+    super.key,
+    required this.pkg,
+    this.initialTab = 0,
+    this.initialLogScript = '',
+    this.initialCrashRecordId = 0,
+  });
   final String pkg;
+  final int initialTab;
+  final String initialLogScript;
+  final int initialCrashRecordId;
 
   @override
   ConsumerState<AppDetailPage> createState() => _AppDetailPageState();
@@ -41,6 +50,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   String _recordScriptFilter = '';
   int _tabIndex = 0;
   int _lastActivityTab = 0;
+  bool _headerCollapsed = false;
   final Set<String> _pendingControls = {};
 
   bool _coreFetching = false;
@@ -55,9 +65,13 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 5, vsync: this);
+    _tabIndex = widget.initialTab.clamp(0, 4);
+    _lastActivityTab = _tabIndex;
+    _logScriptFilter = widget.initialLogScript;
+    _tabs = TabController(length: 5, vsync: this, initialIndex: _tabIndex);
     _tabs.addListener(_onTabChanged);
     _loadCore();
+    if (_tabIndex == 3) _loadRecords();
     _sub = ref.read(bridgeProvider).events.listen((ev) {
       final t = ev['type'];
       if (t != 'status' && t != 'record' && t != 'detached' && t != 'net') return;
@@ -85,7 +99,12 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
     final idx = _tabs.index;
     if (idx != _tabIndex && mounted) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _tabIndex != idx) setState(() => _tabIndex = idx);
+        if (mounted && _tabIndex != idx) {
+          setState(() {
+            _tabIndex = idx;
+            _headerCollapsed = false;
+          });
+        }
       });
     }
     if (idx == _lastActivityTab) return;
@@ -208,13 +227,39 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
     }
   }
 
+  /// Collapses the full app status/actions card only for the Audit and Logs tabs.
+  /// Only user drags drive auto-expansion so refreshes/new logs cannot make the
+  /// header jump back while the user is reading.
+  bool _handleTabScroll(ScrollNotification n) {
+    if (_tabIndex != 3 && _tabIndex != 4) return false;
+    if (n.metrics.axis != Axis.vertical) return false;
+    if (n is ScrollUpdateNotification) {
+      final delta = n.scrollDelta ?? 0;
+      if (delta > 0 && n.metrics.pixels > 12) {
+        if (!_headerCollapsed && _action == null) {
+          setState(() => _headerCollapsed = true);
+        }
+      } else if (delta < 0 && n.metrics.pixels <= 0 && n.dragDetails != null) {
+        if (_headerCollapsed) setState(() => _headerCollapsed = false);
+      }
+    } else if (n is OverscrollNotification) {
+      if (n.overscroll < 0 && n.metrics.pixels <= 0 && _headerCollapsed) {
+        setState(() => _headerCollapsed = false);
+      }
+    }
+    return false;
+  }
+
   // ---- header actions -------------------------------------------------------
 
   /// Serializes header actions in the UI so impatient taps cannot queue multiple
   /// relaunch/attach requests while the first one is still running.
   Future<void> _runAction(String key, Future<void> Function() body) async {
     if (_action != null) return;
-    setState(() => _action = key);
+    setState(() {
+      _action = key;
+      _headerCollapsed = false;
+    });
     try {
       await body();
     } finally {
@@ -656,27 +701,92 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
                 ? EmptyState(icon: Icons.error_outline, title: s.failed, subtitle: _error!)
                 : Column(
                     children: [
-                      _header(context, s),
+                      AnimatedSize(
+                        duration: const Duration(milliseconds: 200),
+                        curve: Curves.easeOutCubic,
+                        alignment: Alignment.topCenter,
+                        child: _headerCollapsed ? _compactHeader(context, s) : _header(context, s),
+                      ),
                       Expanded(
-                        child: TabBarView(
-                          controller: _tabs,
-                          children: [
-                            _hooksTab(context, s),
-                            _scriptsTab(context, s),
-                            _extensionsTab(context, s),
-                            _recordsTab(context, s),
-                            SessionLogsTab(
-                              key: _logsTabKey,
-                              pkg: pkg,
-                              active: _tabIndex == 4,
-                              initialScriptFilter: _logScriptFilter,
-                              scriptNames: _scripts.map((e) => e.name).toList(),
-                            ),
-                          ],
+                        child: NotificationListener<ScrollNotification>(
+                          onNotification: _handleTabScroll,
+                          child: TabBarView(
+                            controller: _tabs,
+                            children: [
+                              _hooksTab(context, s),
+                              _scriptsTab(context, s),
+                              _extensionsTab(context, s),
+                              _recordsTab(context, s),
+                              SessionLogsTab(
+                                key: _logsTabKey,
+                                pkg: pkg,
+                                active: _tabIndex == 4,
+                                initialScriptFilter: _logScriptFilter,
+                                initialCrashRecordId: widget.initialCrashRecordId,
+                                scriptNames: _scripts.map((e) => e.name).toList(),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ],
                   ),
+    );
+  }
+
+  Widget _compactHeader(BuildContext context, S s) {
+    final scheme = Theme.of(context).colorScheme;
+    final cfg = asMap(_detail['config']);
+    final rt = asMap(_detail['runtime']);
+    final injected = rt['injected'] == true || _detail['injected'] == true;
+    final lastError = '${rt['lastError'] ?? ''}';
+    final pid = (rt['pid'] is int) ? rt['pid'] as int : 0;
+    final delaySec = cfg['injectDelaySec'] is num ? (cfg['injectDelaySec'] as num).toInt() : 0;
+    final status = injected
+        ? '${s.injected}${pid > 0 ? ' · PID $pid' : ''}'
+        : (_detail['installed'] == true ? s.notRunning : s.t('未安装', 'Not installed'));
+    final extras = <String>[
+      if (delaySec > 0) '延迟 ${delaySec}s',
+      if (cfg['autoAttach'] == false) '自动重挂关闭',
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => setState(() => _headerCollapsed = false),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Row(
+              children: [
+                Icon(
+                  injected ? Icons.bolt : Icons.circle_outlined,
+                  size: 16,
+                  color: injected ? Colors.green : scheme.outline,
+                ),
+                const SizedBox(width: 6),
+                if (lastError.isNotEmpty) ...[
+                  Icon(Icons.error_outline, size: 15, color: scheme.error),
+                  const SizedBox(width: 4),
+                ],
+                Flexible(
+                  child: Text(
+                    [status, ...extras].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                const Spacer(),
+                Text('展开', style: TextStyle(fontSize: 11, color: scheme.outline)),
+                Icon(Icons.expand_more, size: 16, color: scheme.outline),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 

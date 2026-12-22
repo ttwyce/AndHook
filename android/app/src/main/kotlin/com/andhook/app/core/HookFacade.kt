@@ -393,6 +393,7 @@ class HookFacade(private val context: Context) {
 
         // ---- scripts (M3) -----------------------------------------------
         "listScripts" -> mapOf("pkg" to a.str("pkg"), "scripts" to scriptMaps(a.str("pkg")))
+        "scriptOverview" -> scriptOverview()
         "scriptGet" -> scriptGet(a.str("pkg"), a.str("name"))
         "saveScript", "scriptSave" -> saveScript(a.str("pkg"), a.str("name"), a.str("code"), if (a.has("enabled")) a.bool("enabled") else null)
         "scriptImport" -> scriptImport(a)
@@ -967,6 +968,31 @@ class HookFacade(private val context: Context) {
         return out
     }
 
+    /** All configured apps + their scripts/status in one read-lane call for the Script Workspace. */
+    private fun scriptOverview(): Map<String, Any?> {
+        val configs = configStore.listAppConfigs()
+            .sortedWith(compareBy({ it.appName.lowercase() }, { it.pkg }))
+        val apps = ArrayList<Map<String, Any?>>()
+        for (cfg in configs) {
+            val label = cfg.appName.ifBlank { runCatching { appRepo.labelOf(cfg.pkg) }.getOrDefault(cfg.pkg) }.ifBlank { cfg.pkg }
+            val rt = runtime.snapshotMap(cfg.pkg)
+            apps.add(
+                mapOf(
+                    "pkg" to cfg.pkg,
+                    "label" to label,
+                    "icon" to "",
+                    "configured" to true,
+                    "enabled" to cfg.enabled,
+                    "injected" to (rt["injected"] == true),
+                    "pid" to ((rt["pid"] as? Number)?.toInt() ?: 0),
+                    "updatedAt" to cfg.updatedAt,
+                    "scripts" to scriptMaps(cfg.pkg),
+                )
+            )
+        }
+        return mapOf("apps" to apps)
+    }
+
     private fun scriptGet(pkg: String, name: String): Map<String, Any?> {
         val status = runtime.scriptStatusSnapshot(pkg, name)
         val fields = scriptStatusFields(status)
@@ -1013,6 +1039,7 @@ class HookFacade(private val context: Context) {
         if (!ScriptNames.validPkg(pkg)) throw CoreException("INVALID_PKG", "invalid package name: $pkg")
         val saved = scriptManager.save(pkg, rawName, code, enabled)
         val reload = scheduleFullReload(pkg)
+        eventBus.emit("scripts_changed", mapOf("pkg" to pkg, "name" to saved.name))
         appRepo.labelOf(pkg).takeIf { it.isNotBlank() }?.let { label ->
             val cfg = configStore.getAppConfig(pkg)
             if (cfg == null || cfg.appName.isBlank()) {
@@ -1049,6 +1076,7 @@ class HookFacade(private val context: Context) {
         if (!removed) throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
         val reload = scheduleFullReload(pkg)
         runtime.forgetScriptStatus(pkg, name)
+        eventBus.emit("scripts_changed", mapOf("pkg" to pkg, "name" to name))
         return mapOf("ok" to true, "name" to name, "reload" to reload)
     }
 
@@ -1056,6 +1084,7 @@ class HookFacade(private val context: Context) {
         if (name == ScriptNames.GENERATED) throw CoreException("READONLY", "generated script is controlled by hook configs")
         if (!scriptManager.setEnabled(pkg, name, enabled)) throw CoreException("SCRIPT_NOT_FOUND", "script not found: $name")
         val reload = scheduleFullReload(pkg)
+        eventBus.emit("scripts_changed", mapOf("pkg" to pkg, "name" to name, "enabled" to enabled))
         return mapOf(
             "ok" to true, "name" to name, "enabled" to enabled, "reload" to reload,
             "status" to runtime.scriptStatusSnapshot(pkg, name),
@@ -1079,7 +1108,7 @@ class HookFacade(private val context: Context) {
         val items = recordSink.list(q).map { it.toMap() }
         val total = recordSink.count(RecordQuery(
             pkg = q.pkg, type = q.type, keyword = q.keyword, since = q.since, until = q.until,
-            marked = q.marked, script = q.script,
+            marked = q.marked, read = q.read, script = q.script,
         ))
         val nextAfterId = if (items.size >= q.limit && items.isNotEmpty()) {
             (items.last()["id"] as? Long) ?: 0L
@@ -1125,12 +1154,17 @@ class HookFacade(private val context: Context) {
             if (id > 0) ids.add(id)
         }
         if (ids.isNotEmpty()) return mapOf("ok" to true, "deleted" to recordSink.delete(ids))
-        val deleted = recordSink.deleteWhere(
-            pkg = a.str("pkg").takeIf { it.isNotBlank() },
-            type = a.str("type").takeIf { it.isNotBlank() },
-            before = if (a.has("before")) a.long("before", 0L) else null,
-        )
-        return mapOf("ok" to true, "deleted" to deleted)
+        // Legacy MCP/caller shape: before + pkg/type. Keep its exact semantics.
+        if (a.has("before") && !a.has("script") && !a.has("keyword") && !a.has("since") && !a.has("read") && !a.has("marked")) {
+            val deleted = recordSink.deleteWhere(
+                pkg = a.str("pkg").takeIf { it.isNotBlank() },
+                type = a.str("type").takeIf { it.isNotBlank() },
+                before = if (a.has("before")) a.long("before", 0L) else null,
+            )
+            return mapOf("ok" to true, "deleted" to deleted)
+        }
+        val q = RecordQuery.fromJson(a).copy(afterId = null, minId = null, offset = 0)
+        return mapOf("ok" to true, "deleted" to recordSink.deleteMatching(q))
     }
 
     private fun recordExport(a: JSONObject): Map<String, Any?> {
@@ -1142,7 +1176,29 @@ class HookFacade(private val context: Context) {
         } else {
             try { org.json.JSONArray(content).length() } catch (t: Throwable) { 0 }
         }
-        return mapOf("ok" to true, "format" to format, "content" to content, "count" to count)
+        val res = mutableMapOf<String, Any?>(
+            "ok" to true, "format" to format, "content" to content, "count" to count,
+            "shared" to false, "shareError" to "", "name" to "",
+        )
+        if (a.bool("share", false)) {
+            val dir = File(appContext.cacheDir, "record_exports").apply { mkdirs() }
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+            val name = "andhook-records-$stamp.$format"
+            val file = File(dir, name)
+            file.writeText(content)
+            val shareError = StringBuilder()
+            val shared = runCatching { shareRecordExportFile(file, format) }.getOrElse {
+                shareError.append(it.message ?: it.toString())
+                false
+            }
+            pruneLogExportFiles(dir)
+            res["name"] = name
+            res["file"] = file.absolutePath
+            res["bytes"] = content.toByteArray().size
+            res["shared"] = shared
+            res["shareError"] = shareError.toString()
+        }
+        return res
     }
 
     // ---- DEX browser & smali (M9) ------------------------------------------------
@@ -1625,6 +1681,27 @@ class HookFacade(private val context: Context) {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(send, "分享 AndHook 日志").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        appContext.startActivity(chooser)
+        return true
+    }
+
+    private fun shareRecordExportFile(file: File, format: String): Boolean {
+        val uri = Uri.parse(
+            "content://${appContext.packageName}.logs/${Uri.encode("records")}/${Uri.encode(file.name)}"
+        )
+        val mime = if (format == "jsonl") "application/x-ndjson" else "application/json"
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_SUBJECT, "AndHook 记录导出")
+            putExtra(Intent.EXTRA_TEXT, "AndHook 记录导出 ${file.name}")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(appContext.contentResolver, "AndHook records", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "分享 AndHook 记录").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }

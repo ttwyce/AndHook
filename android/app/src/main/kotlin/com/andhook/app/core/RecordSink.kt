@@ -120,12 +120,18 @@ class RecordSink(
     fun stats(pkg: String? = null): Map<String, Any?> {
         val total: Long
         val marked: Long
+        val unread: Long
+        val unreadAudit: Long
         if (pkg.isNullOrBlank()) {
             total = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records", emptyList()))
             marked = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records WHERE marked = 1", emptyList()))
+            unread = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records WHERE read = 0", emptyList()))
+            unreadAudit = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records WHERE read = 0 AND type IN ('CRASH','EXIT','ERROR')", emptyList()))
         } else {
             total = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records WHERE pkg = ?", listOf(pkg)))
             marked = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records WHERE pkg = ? AND marked = 1", listOf(pkg)))
+            unread = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records WHERE pkg = ? AND read = 0", listOf(pkg)))
+            unreadAudit = queryLong(RecordSql.Sql("SELECT COUNT(*) FROM records WHERE pkg = ? AND read = 0 AND type IN ('CRASH','EXIT','ERROR')", listOf(pkg)))
         }
         val byType = LinkedHashMap<String, Long>()
         db.rawQuery(RecordSql.statsByType(pkg).sql, RecordSql.statsByType(pkg).args.toTypedArray()).use { c ->
@@ -141,6 +147,8 @@ class RecordSink(
         return mapOf(
             "total" to total,
             "marked" to marked,
+            "unread" to unread,
+            "unreadAudit" to unreadAudit,
             "byType" to byType,
             "byPkg" to byPkg,
             "sizeBytes" to sizeBytes,
@@ -192,6 +200,13 @@ class RecordSink(
         }
         val where = if (parts.isEmpty()) "1=1" else parts.joinToString(" AND ")
         return db.delete(RecordSql.TABLE, where, args.toTypedArray())
+    }
+
+    /** Deletes all records matching the full query filter (used by the audit page's filtered clear). */
+    @Synchronized
+    fun deleteMatching(query: RecordQuery): Int {
+        val sql = RecordSql.deleteMatching(query)
+        return db.delete(RecordSql.TABLE, sql.sql.removePrefix("DELETE FROM ${RecordSql.TABLE} WHERE "), sql.args.toTypedArray())
     }
 
     @Synchronized

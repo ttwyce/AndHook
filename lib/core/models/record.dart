@@ -55,6 +55,25 @@ class Record {
         read: j['read'] == true,
       );
 
+  Record copyWith({bool? read, bool? marked}) => Record(
+        id: id,
+        pkg: pkg,
+        pid: pid,
+        time: time,
+        type: type,
+        subType: subType,
+        className: className,
+        methodName: methodName,
+        fieldName: fieldName,
+        params: params,
+        result: result,
+        stack: stack,
+        extra: extra,
+        script: script,
+        marked: marked ?? this.marked,
+        read: read ?? this.read,
+      );
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'pkg': pkg,

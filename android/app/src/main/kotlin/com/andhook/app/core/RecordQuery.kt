@@ -10,6 +10,8 @@ data class RecordQuery(
     val since: Long? = null,
     val until: Long? = null,
     val marked: Boolean? = null,
+    /** Filter by read/unread state; null = any. */
+    val read: Boolean? = null,
     val script: String? = null,
     val afterId: Long? = null,
     /** Only records with id > minId (forward cursor from MCP `afterId`). */
@@ -35,6 +37,7 @@ data class RecordQuery(
             since = if (o.has("since") && !o.isNull("since")) o.long("since", 0L) else null,
             until = if (o.has("until") && !o.isNull("until")) o.long("until", 0L) else null,
             marked = if (o.has("marked") && !o.isNull("marked")) o.bool("marked") else null,
+            read = if (o.has("read") && !o.isNull("read")) o.bool("read") else null,
             script = o.str("script").ifBlank { null },
             afterId = if (o.has("afterId") && !o.isNull("afterId")) o.long("afterId", 0L)
                 else if (o.has("beforeId") && !o.isNull("beforeId")) o.long("beforeId", 0L) else null,
@@ -149,6 +152,7 @@ object RecordSql {
         n.since?.let { parts.add("time >= ?"); args.add(it.toString()) }
         n.until?.let { parts.add("time <= ?"); args.add(it.toString()) }
         n.marked?.let { parts.add("marked = ?"); args.add(if (it) "1" else "0") }
+        n.read?.let { parts.add("read = ?"); args.add(if (it) "1" else "0") }
         n.afterId?.let {
             if (n.orderDesc) {
                 parts.add("id < ?")
@@ -211,6 +215,12 @@ object RecordSql {
     fun clear(pkg: String?): Sql =
         if (pkg.isNullOrBlank()) Sql("DELETE FROM $TABLE", emptyList())
         else Sql("DELETE FROM $TABLE WHERE pkg = ?", listOf(pkg))
+
+    /** Delete all records matching the same filters used by list/export (ignores paging cursors). */
+    fun deleteMatching(q: RecordQuery): Sql {
+        val w = where(q.copy(afterId = null, minId = null, offset = 0))
+        return Sql("DELETE FROM $TABLE WHERE ${w.sql}", w.args)
+    }
 
     /**
      * Shared WHERE builder for logs (list / count / export / delete). Newest-first

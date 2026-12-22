@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/bridge/core_bridge.dart';
 import '../../core/state/providers.dart';
 import '../home/home_page.dart';
 import '../records/records_page.dart';
@@ -24,6 +27,94 @@ class HomeShell extends ConsumerStatefulWidget {
 
 class _HomeShellState extends ConsumerState<HomeShell> {
   final BackGuard _backGuard = BackGuard(window: const Duration(seconds: 2));
+  int _recordBadge = 0;
+  int _scriptBadge = 0;
+  Timer? _badgeDebounce;
+  StreamSubscription<Map<String, dynamic>>? _badgeSub;
+  bool _badgeBusy = false;
+  bool _badgeAgain = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshBadges();
+    _badgeSub = ref.read(bridgeProvider).events.listen((ev) {
+      final t = ev['type'];
+      if (t != 'status' && t != 'record' && t != 'scripts_changed' && t != 'injectSuccess' && t != 'app_changed') return;
+      if (t == 'record') {
+        final data = ev['data'];
+        final rt = data is Map ? '${data['type'] ?? ''}' : '';
+        if (rt != 'CRASH' && rt != 'EXIT' && rt != 'ERROR') return;
+      }
+      _badgeDebounce?.cancel();
+      _badgeDebounce = Timer(const Duration(milliseconds: 800), () {
+        if (mounted) _refreshBadges();
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _badgeDebounce?.cancel();
+    _badgeSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refreshBadges() async {
+    if (_badgeBusy) {
+      _badgeAgain = true;
+      return;
+    }
+    _badgeBusy = true;
+    try {
+      do {
+        _badgeAgain = false;
+        final bridge = ref.read(bridgeProvider);
+        var records = 0;
+        var scripts = 0;
+        try {
+          final r = asMap(await bridge.invoke('recordStats', {}));
+          records = r['unreadAudit'] is num
+              ? (r['unreadAudit'] as num).toInt()
+              : (r['unread'] is num ? (r['unread'] as num).toInt() : 0);
+        } catch (_) {
+          // Badge is optional; the tab still works when stats are unavailable.
+        }
+        try {
+          final r = asMap(await bridge.invoke('scriptOverview', {}));
+          for (final app in asMapList(r['apps'])) {
+            for (final raw in asMapList(app['scripts'])) {
+              if (raw['generated'] == true) continue;
+              final status = '${raw['status'] ?? ''}';
+              final failed = '${raw['lastError'] ?? ''}'.trim().isNotEmpty || status == 'failed' || status == 'error';
+              if (failed) scripts++;
+            }
+          }
+        } catch (_) {
+          // Ignore badge failures.
+        }
+        if (!mounted) return;
+        if (records != _recordBadge || scripts != _scriptBadge) {
+          setState(() {
+            _recordBadge = records;
+            _scriptBadge = scripts;
+          });
+        }
+      } while (_badgeAgain && mounted);
+    } finally {
+      _badgeBusy = false;
+    }
+  }
+
+  Widget _badgedIcon(IconData icon, int count, Key badgeKey) {
+    final child = Icon(icon);
+    if (count <= 0) return child;
+    return Badge(
+      key: badgeKey,
+      label: Text(count > 99 ? '99+' : '$count'),
+      child: child,
+    );
+  }
 
   /// Only build the active tab. The old IndexedStack instantiated all four pages
   /// at startup, causing duplicate appList/recordList/listScripts requests and
@@ -96,8 +187,14 @@ class _HomeShellState extends ConsumerState<HomeShell> {
           },
           destinations: [
             NavigationDestination(icon: const Icon(Icons.apps), label: s.home),
-            NavigationDestination(icon: const Icon(Icons.receipt_long), label: s.records),
-            NavigationDestination(icon: const Icon(Icons.code), label: s.scripts),
+            NavigationDestination(
+              icon: _badgedIcon(Icons.receipt_long, _recordBadge, const Key('nav-records-badge')),
+              label: s.records,
+            ),
+            NavigationDestination(
+              icon: _badgedIcon(Icons.code, _scriptBadge, const Key('nav-scripts-badge')),
+              label: s.scripts,
+            ),
             NavigationDestination(icon: const Icon(Icons.settings), label: s.settings),
           ],
         ),

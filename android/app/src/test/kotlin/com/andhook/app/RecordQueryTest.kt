@@ -98,6 +98,17 @@ class RecordQueryTest {
     }
 
     @Test
+    fun readFilterAndDeleteMatching() {
+        val q = RecordQuery(pkg = "com.a", type = "CRASH,EXIT,ERROR", read = false, marked = true)
+        val s = RecordSql.select(q)
+        assertTrue(s.sql.contains("pkg = ? AND type IN (?,?,?) AND marked = ? AND read = ?"))
+        assertEquals(listOf("com.a", "CRASH", "EXIT", "ERROR", "1", "0", "100", "0"), s.args)
+        val d = RecordSql.deleteMatching(q.copy(afterId = 99L, minId = 3L, limit = 10))
+        assertEquals("DELETE FROM records WHERE pkg = ? AND type IN (?,?,?) AND marked = ? AND read = ?", d.sql)
+        assertEquals(listOf("com.a", "CRASH", "EXIT", "ERROR", "1", "0"), d.args)
+    }
+
+    @Test
     fun countAndStatsQueries() {
         val c = RecordSql.count(RecordQuery(pkg = "com.a", type = "LOG"))
         assertEquals("SELECT COUNT(*) FROM records WHERE pkg = ? AND type = ?", c.sql)

@@ -19,12 +19,14 @@ class SessionLogsTab extends ConsumerStatefulWidget {
     required this.pkg,
     required this.active,
     this.initialScriptFilter = '',
+    this.initialCrashRecordId = 0,
     this.scriptNames = const [],
   });
 
   final String pkg;
   final bool active;
   final String initialScriptFilter;
+  final int initialCrashRecordId;
   final List<String> scriptNames;
 
   @override
@@ -45,6 +47,7 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
 
   final _scroll = ScrollController();
   final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
   final List<LogSession> _sessions = [];
   List<LogLine> _logs = [];
   int? _sessionFilter;
@@ -60,6 +63,7 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
   int _unseen = 0;
   int _generation = 0;
   bool _selectionInitialized = false;
+  bool _toolbarCollapsed = false;
   String? _error;
   Timer? _debounce;
   StreamSubscription<Map<String, dynamic>>? _sub;
@@ -93,6 +97,7 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
       if (widget.active) _refresh();
     }
     if (!oldWidget.active && widget.active) {
+      _toolbarCollapsed = false;
       _refresh(showLoading: !_loading && _sessions.isEmpty && _logs.isEmpty);
     }
   }
@@ -103,6 +108,7 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
     _sub?.cancel();
     _scroll.dispose();
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -176,8 +182,11 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
         ..addAll(sessions);
       if (!_selectionInitialized) {
         _selectionInitialized = true;
-        final active = sessions.where((s) => s.active).toList();
-        _sessionFilter = active.isNotEmpty ? active.first.id : null;
+        final crashMatch = widget.initialCrashRecordId > 0
+            ? sessions.where((s) => s.crashRecordId == widget.initialCrashRecordId).firstOrNull
+            : null;
+        final active = sessions.where((s) => s.active).firstOrNull;
+        _sessionFilter = crashMatch?.id ?? active?.id;
       } else if (_sessionFilter != null && !sessions.any((s) => s.id == _sessionFilter)) {
         _sessionFilter = null;
       }
@@ -728,10 +737,77 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
     return sum;
   }
 
-  @override
-  Widget build(BuildContext context) {
+  bool _handleLogScrollNotification(ScrollNotification n) {
+    if (!widget.active || n.metrics.axis != Axis.vertical) return false;
+    if (n is ScrollUpdateNotification) {
+      final delta = n.scrollDelta ?? 0;
+      if (delta > 0 && n.metrics.pixels > 56) {
+        if (!_toolbarCollapsed) setState(() => _toolbarCollapsed = true);
+      } else if (delta < 0 && n.metrics.pixels <= 0 && n.dragDetails != null) {
+        if (_toolbarCollapsed) setState(() => _toolbarCollapsed = false);
+      }
+    } else if (n is OverscrollNotification && n.overscroll < 0 && n.metrics.pixels <= 0) {
+      if (_toolbarCollapsed) setState(() => _toolbarCollapsed = false);
+    }
+    return false;
+  }
+
+  void _expandToolbar({bool focusSearch = false}) {
+    setState(() => _toolbarCollapsed = false);
+    if (focusSearch) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _searchFocus.requestFocus();
+      });
+    }
+  }
+
+  List<PopupMenuEntry<String>> _moreMenuItems() {
+    return [
+      if ((_selectedSession ?? _activeSession) != null)
+        PopupMenuItem(
+          value: 'export_session',
+          child: Text('导出${_sessionFilter != null ? '当前会话' : '活动会话'}日志…'),
+        ),
+      const PopupMenuItem(value: 'export_filtered', child: Text('导出当前筛选结果…')),
+      const PopupMenuItem(value: 'export_all', child: Text('导出本应用全部日志…')),
+      const PopupMenuDivider(),
+      if (_sessionFilter != null)
+        const PopupMenuItem(value: 'clear_session', child: Text('清空当前会话日志…')),
+      if (_filterActive) const PopupMenuItem(value: 'delete_filtered', child: Text('删除筛选结果…')),
+      const PopupMenuItem(value: 'clear_app', child: Text('清空本应用日志…')),
+    ];
+  }
+
+  Future<void> _handleMoreAction(String v) async {
+    switch (v) {
+      case 'export_session':
+        final s = _selectedSession ?? _activeSession;
+        if (s != null) {
+          await _chooseAndExport(sessionId: s.id, label: _sessionTitle(s));
+        }
+        break;
+      case 'export_filtered':
+        await _chooseAndExport(filtered: true, label: '当前筛选结果');
+        break;
+      case 'export_all':
+        await _chooseAndExport(label: '本应用全部日志');
+        break;
+      case 'clear_session':
+        await _confirmClearSession();
+        break;
+      case 'delete_filtered':
+        await _confirmDeleteFiltered();
+        break;
+      case 'clear_app':
+        await _confirmClearApp();
+        break;
+    }
+  }
+
+  Widget _fullLogsToolbar(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
@@ -754,6 +830,7 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
             Expanded(
               child: TextField(
                 controller: _searchCtrl,
+                focusNode: _searchFocus,
                 textInputAction: TextInputAction.search,
                 decoration: InputDecoration(
                   hintText: '搜索日志关键字',
@@ -786,45 +863,8 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
             PopupMenuButton<String>(
               tooltip: '导出与清理',
               icon: const Icon(Icons.more_vert),
-              onSelected: (v) async {
-                switch (v) {
-                  case 'export_session':
-                    final s = _selectedSession ?? _activeSession;
-                    if (s != null) {
-                      await _chooseAndExport(sessionId: s.id, label: _sessionTitle(s));
-                    }
-                    break;
-                  case 'export_filtered':
-                    await _chooseAndExport(filtered: true, label: '当前筛选结果');
-                    break;
-                  case 'export_all':
-                    await _chooseAndExport(label: '本应用全部日志');
-                    break;
-                  case 'clear_session':
-                    await _confirmClearSession();
-                    break;
-                  case 'delete_filtered':
-                    await _confirmDeleteFiltered();
-                    break;
-                  case 'clear_app':
-                    await _confirmClearApp();
-                    break;
-                }
-              },
-              itemBuilder: (_) => [
-                if ((_selectedSession ?? _activeSession) != null)
-                  PopupMenuItem(
-                    value: 'export_session',
-                    child: Text('导出${_sessionFilter != null ? '当前会话' : '活动会话'}日志…'),
-                  ),
-                const PopupMenuItem(value: 'export_filtered', child: Text('导出当前筛选结果…')),
-                const PopupMenuItem(value: 'export_all', child: Text('导出本应用全部日志…')),
-                const PopupMenuDivider(),
-                if (_sessionFilter != null)
-                  const PopupMenuItem(value: 'clear_session', child: Text('清空当前会话日志…')),
-                if (_filterActive) const PopupMenuItem(value: 'delete_filtered', child: Text('删除筛选结果…')),
-                const PopupMenuItem(value: 'clear_app', child: Text('清空本应用日志…')),
-              ],
+              onSelected: _handleMoreAction,
+              itemBuilder: (_) => _moreMenuItems(),
             ),
           ]),
         ),
@@ -877,6 +917,138 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
             ),
           ]),
         ),
+      ],
+    );
+  }
+
+  String _compactSessionTitle() {
+    if (_sessionFilter == null) return '全部会话';
+    final selected = _selectedSession;
+    if (selected != null) return _sessionTitle(selected);
+    return _sessionFilter == 0 ? '历史日志' : '会话 #$_sessionFilter';
+  }
+
+  Widget _compactLogsBar(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final levelColor = _levelFilter.isEmpty ? scheme.onSurfaceVariant : logLevelColor(context, _levelFilter);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(6, 4, 2, 4),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: '展开日志工具条',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.expand_more, size: 20),
+            onPressed: _expandToolbar,
+          ),
+          Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: _showSessionSheet,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                child: Row(children: [
+                  Flexible(
+                    child: Text(
+                      _compactSessionTitle(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  const Icon(Icons.arrow_drop_down, size: 18),
+                ]),
+              ),
+            ),
+          ),
+          PopupMenuButton<String>(
+            tooltip: '日志级别',
+            initialValue: _levelFilter,
+            onSelected: _setLevel,
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: '', child: Text('全部级别')),
+              for (final lv in logLevelOrder)
+                PopupMenuItem(
+                  value: lv,
+                  child: Row(children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(color: logLevelColor(context, lv), shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(logLevelLabel(lv)),
+                  ]),
+                ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text(
+                  _levelFilter.isEmpty ? '全部' : logLevelLabel(_levelFilter),
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: levelColor),
+                ),
+                Icon(Icons.arrow_drop_down, size: 16, color: levelColor),
+              ]),
+            ),
+          ),
+          IconButton(
+            tooltip: '搜索日志',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            padding: EdgeInsets.zero,
+            icon: Icon(Icons.search, size: 20, color: _keyword.trim().isNotEmpty ? scheme.primary : null),
+            onPressed: () => _expandToolbar(focusSearch: true),
+          ),
+          IconButton(
+            tooltip: '筛选脚本 / 来源',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            padding: EdgeInsets.zero,
+            icon: Badge(
+              isLabelVisible: _scriptFilter.isNotEmpty || _sourceFilter.isNotEmpty,
+              smallSize: 7,
+              child: const Icon(Icons.filter_list, size: 20),
+            ),
+            onPressed: _showFilterSheet,
+          ),
+          IconButton(
+            tooltip: _follow ? '跟随最新' : '已暂停，点击跟随',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            padding: EdgeInsets.zero,
+            icon: Icon(_follow ? Icons.vertical_align_bottom : Icons.pause, size: 20),
+            onPressed: () => setState(() {
+              _follow = !_follow;
+              _unseen = 0;
+              if (_follow) _refresh(showLoading: false);
+            }),
+          ),
+          PopupMenuButton<String>(
+            tooltip: '导出与清理',
+            icon: const Icon(Icons.more_vert, size: 20),
+            padding: EdgeInsets.zero,
+            onSelected: _handleMoreAction,
+            itemBuilder: (_) => _moreMenuItems(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      children: [
+        AnimatedSize(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: _toolbarCollapsed ? _compactLogsBar(context) : _fullLogsToolbar(context),
+        ),
         if (_unseen > 0)
           Material(
             color: scheme.primaryContainer,
@@ -901,7 +1073,12 @@ class SessionLogsTabState extends ConsumerState<SessionLogsTab> {
               ),
             ),
           ),
-        Expanded(child: _logBody(context)),
+        Expanded(
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _handleLogScrollNotification,
+            child: _logBody(context),
+          ),
+        ),
       ],
     );
   }

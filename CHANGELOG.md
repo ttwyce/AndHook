@@ -2,6 +2,16 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.28] — 2026-12-22
+
+- **应用详情双段滑动折叠 + 记录页重做（全局审计中心）+ 脚本页重做（脚本工作台）+ 底栏徽标与深链**:
+  - **应用详情折叠头部**：在「记录」「日志」Tab 向上滑动超过约 12px 时，顶部状态/操作卡自动收起为 32–36px 紧凑状态条（状态圆点、注入状态/PID、延迟或自动重挂关闭提示、错误图标与“展开”），回顶/顶部下拉/点击状态条恢复；列表中间向下滑动、程序化刷新、新日志到达不会自动展开，注入/重启/断开等动作进行中不折叠；切换 Tab 自动展开。`AppDetailPage` 新增 `initialTab`、`initialLogScript`、`initialCrashRecordId`，路由 `/app/:pkg?tab=records|logs&script=<name>&crashRecordId=<id>` 可直达。
+  - **日志工具条第二段折叠**：日志 Tab 继续上滑超过约 56px，会话卡 + 级别标签 + 搜索框 + 统计行折叠为约 40px 紧凑工具栏（展开日志工具条、会话选择、级别下拉、搜索、筛选、跟随、导出与清理）；搜索图标展开完整工具条并聚焦搜索框，筛选/导出菜单直接可用，回顶或手动展开恢复；记录 Tab 仅做第一段折叠，保留脚本筛选 chips。
+  - **记录页 → 全局审计中心**：顶部摘要卡展示未读/CRASH/EXIT/ERROR（来自 `recordStats` 的 `unreadAudit/byType`）；默认「审计」筛选 `CRASH,EXIT,ERROR`，快捷 chips：审计/全部/Hook/扩展/网络/LOG；关键字搜索、高级筛选（应用 / 脚本 / 时间全部·1h·24h·7d / 状态全部·未读·已标记）；按日期分组卡片，CRASH/EXIT 高亮展示原因摘要、`reasonName` 与「查看会话日志」深链（跳转对应 `crashRecordId` 的日志会话）；点击详情自动标为已读，长按进入多选，可批量标已读/添加标记/删除/取消；按当前筛选导出 JSON/JSONL 调用系统分享；按当前筛选清空需二次确认。后端 `RecordQuery` 新增 `read` 过滤，`RecordSink` 新增 `deleteMatching` 与 `unread/unreadAudit` 统计，`recordDelete` 支持按完整筛选条件删除，`recordExport` 新增 `share`（写入 `cacheDir/record_exports/` 并经 `LogShareProvider` 分享）；`Record.copyWith` 便于本地已读状态更新。
+  - **脚本页 → 脚本工作台**：新增后端聚合接口 `scriptOverview`（单次请求返回配置应用、注入状态、PID、更新时间及每个脚本的状态/PID/最近错误/最后日志/计数），替代原先最多 30 次 `listScripts`；顶部统计筛选 chips（全部/有问题/运行中/已停用及数量）、搜索（脚本名/应用名/包名）、应用筛选 chips；扁平脚本卡片展示应用、脚本名、状态、PID、最近错误或最后日志、日志/记录计数与更新时间；问题脚本置顶；行内开关乐观更新并调用 `scriptEnable`，菜单支持编辑/热重载/查看日志/复制代码/删除，点击卡片直接进编辑器；`__generated__.js` 归入默认折叠的“自动生成的脚本”分组；新建/导入（及模板新建）自动选择当前已注入且运行中的应用，否则选择最近更新的应用（`scriptOverview` 附带 `updatedAt`）；脚本保存/删除/启停后发出 `scripts_changed` 事件刷新工作台与徽标。
+  - **底栏徽标与懒加载**：`HomeShell` 在记录图标显示未读 `CRASH/EXIT/ERROR` 数量徽标、脚本图标显示失败脚本数量徽标；徽标仅调用轻量的 `recordStats` 与 `scriptOverview`，不触发 `recordList`/`listScripts`/`appList`，并保留“只构建当前 Tab”的懒加载行为；事件刷新带 800ms 防抖且只对审计类 record 事件响应。
+  - **测试与发布**：新增 `test/workbench_test.dart`（12 个组件测试）覆盖审计页默认查询/摘要/分组/深链、点击自动已读与批量操作、高级筛选/导出/按筛选清空、脚本工作台聚合加载/问题置顶/筛选/行内开关/菜单/生成脚本折叠/新建与导入自动选当前或最近应用、底栏徽标与详情折叠两段阈值；`performance_ui_test.dart` 更新为验证 `scriptOverview` 单请求。Kotlin **170 个测试全部通过**，Flutter **54 个测试全部通过**，`flutter analyze` 无问题。版本升至 `0.2.28`（`pubspec.yaml` 0.2.28+30），MCP 工具数仍为 56。
+
 ## [0.2.27] — 2026-12-22
 
 - **日志系统重构：按注入会话组织、五级分级配色、筛选/导出/删除，并扩展 MCP 日志工具**:

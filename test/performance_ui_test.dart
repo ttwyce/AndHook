@@ -112,6 +112,34 @@ class _PerfBridge implements CoreBridge {
         return {'hooks': []};
       case 'listScripts':
         return {'scripts': []};
+      case 'scriptOverview':
+        return {
+          'apps': [
+            {
+              'pkg': 'com.demo.one',
+              'label': 'Demo One',
+              'configured': true,
+              'enabled': true,
+              'injected': true,
+              'pid': 4321,
+              'updatedAt': 1000,
+              'scripts': [
+                {
+                  'name': 'ssl.js',
+                  'enabled': true,
+                  'size': 120,
+                  'updatedAt': 1000,
+                  'loaded': true,
+                  'status': 'loaded',
+                  'loadedPids': [4321],
+                  'logCount': 2,
+                  'recordCount': 1,
+                  'lastLogMessage': 'hook ready',
+                },
+              ],
+            },
+          ],
+        };
       case 'extensionGet':
         return {
           'extensions': {},
@@ -207,13 +235,16 @@ void main() {
     expect(tester.widget<Switch>(sw).value, isTrue);
   });
 
-  testWidgets('ScriptsPage asks backend for configured apps only', (tester) async {
+  testWidgets('ScriptsPage uses one scriptOverview request instead of appList + listScripts', (tester) async {
     final bridge = _PerfBridge();
     await tester.pumpWidget(_wrap(bridge, const ScriptsPage()));
     await tester.pumpAndSettle();
 
-    expect(bridge.lastArgs['appList']?['configuredOnly'], isTrue);
-    expect(bridge.lastArgs['appList']?['includeIcons'], isFalse);
+    expect(bridge.calls.where((c) => c == 'scriptOverview').length, 1);
+    expect(bridge.calls.contains('appList'), isFalse);
+    expect(bridge.calls.contains('listScripts'), isFalse);
+    expect(find.text('ssl.js'), findsOneWidget);
+    expect(find.text('运行中'), findsOneWidget);
   });
 
   testWidgets('AppDetailPage loads core data first and activity tabs lazily', (tester) async {
