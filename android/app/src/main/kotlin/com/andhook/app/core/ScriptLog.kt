@@ -125,11 +125,7 @@ object ScriptLog {
         return Parsed(record = rec, log = log)
     }
 
-    private fun normalizeLevel(level: String): String = when (level.lowercase()) {
-        "error", "fatal", "exception" -> "error"
-        "warn", "warning" -> "warn"
-        else -> "info"
-    }
+    private fun normalizeLevel(level: String): String = LogLevels.normalize(level)
 
     private fun payloadText(payload: Any?): String = when (payload) {
         null, JSONObject.NULL -> ""

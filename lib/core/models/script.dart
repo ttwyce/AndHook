@@ -95,25 +95,127 @@ class LogLine {
     this.id = 0,
     this.ts = 0,
     this.pkg = '',
+    this.sessionId = 0,
+    this.pid = 0,
     this.script = '',
+    this.source = 'script',
     this.level = 'info',
     this.message = '',
+    this.extra = '',
   });
 
   final int id;
   final int ts;
   final String pkg;
+  final int sessionId;
+  final int pid;
   final String script;
+  final String source;
   final String level;
   final String message;
+  final String extra;
 
   factory LogLine.fromJson(Map<String, dynamic> j) => LogLine(
-        id: j['id'] is int ? j['id'] as int : 0,
-        ts: j['ts'] is int ? j['ts'] as int : 0,
+        id: _i(j['id']),
+        ts: _i(j['ts']),
         pkg: j['pkg'] is String ? j['pkg'] as String : '',
+        sessionId: _i(j['sessionId']),
+        pid: _i(j['pid']),
         script: j['script'] is String ? j['script'] as String : '',
-        level: j['level'] is String ? j['level'] as String : 'info',
+        source: j['source'] is String && (j['source'] as String).isNotEmpty
+            ? j['source'] as String
+            : 'script',
+        level: normalizeLogLevel(j['level'] is String ? j['level'] as String : 'info'),
         message: j['message'] is String ? j['message'] as String : '',
+        extra: j['extra'] is String ? j['extra'] as String : '',
       );
 }
+
+/// One injection session returned by `logSessions`.
+class LogSession {
+  const LogSession({
+    this.id = 0,
+    this.pkg = '',
+    this.pid = 0,
+    this.processName = '',
+    this.fridaSessionId = 0,
+    this.startedAt = 0,
+    this.endedAt = 0,
+    this.endType = 'RUNNING',
+    this.endReason = '',
+    this.crashRecordId = 0,
+    this.active = false,
+    this.scripts = const [],
+    this.counts = const {},
+  });
+
+  final int id;
+  final String pkg;
+  final int pid;
+  final String processName;
+  final int fridaSessionId;
+  final int startedAt;
+  final int endedAt;
+  final String endType;
+  final String endReason;
+  final int crashRecordId;
+  final bool active;
+  final List<String> scripts;
+  final Map<String, int> counts;
+
+  int get total => counts['total'] ?? 0;
+  int countOf(String level) => counts[level] ?? 0;
+  int? get durationMs => endedAt > 0 && startedAt > 0 ? endedAt - startedAt : null;
+  bool get legacy => id == 0 || endType == 'LEGACY';
+
+  factory LogSession.fromJson(Map<String, dynamic> j) {
+    final rawCounts = j['counts'];
+    final counts = <String, int>{};
+    if (rawCounts is Map) {
+      rawCounts.forEach((key, value) => counts['$key'] = _i(value));
+    }
+    final rawScripts = j['scripts'];
+    return LogSession(
+      id: _i(j['id']),
+      pkg: j['pkg'] is String ? j['pkg'] as String : '',
+      pid: _i(j['pid']),
+      processName: j['processName'] is String ? j['processName'] as String : '',
+      fridaSessionId: _i(j['fridaSessionId']),
+      startedAt: _i(j['startedAt']),
+      endedAt: _i(j['endedAt']),
+      endType: j['endType'] is String ? j['endType'] as String : 'RUNNING',
+      endReason: j['endReason'] is String ? j['endReason'] as String : '',
+      crashRecordId: _i(j['crashRecordId']),
+      active: j['active'] == true || j['endType'] == 'RUNNING',
+      scripts: rawScripts is List ? rawScripts.map((e) => '$e').where((e) => e.isNotEmpty).toList() : const [],
+      counts: counts,
+    );
+  }
+}
+
+const logLevelOrder = ['debug', 'info', 'warn', 'error', 'fatal'];
+
+String normalizeLogLevel(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'debug':
+    case 'verbose':
+    case 'trace':
+      return 'debug';
+    case 'warn':
+    case 'warning':
+      return 'warn';
+    case 'error':
+    case 'exception':
+    case 'severe':
+      return 'error';
+    case 'fatal':
+    case 'critical':
+    case 'assert':
+    case 'wtf':
+      return 'fatal';
+    default:
+      return 'info';
+  }
+}
+
 int _i(dynamic v) => v is int ? v : (v is num ? v.toInt() : int.tryParse('$v') ?? 0);

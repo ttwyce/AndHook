@@ -19,10 +19,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _FakeBridge implements CoreBridge {
-  _FakeBridge({this.reverseApps = false, this.backGuard = true, this.dexDumpEmpty = false});
+  _FakeBridge({this.reverseApps = false, this.backGuard = true, this.dexDumpEmpty = false, this.sessionLogs = false});
   final bool reverseApps;
   final bool backGuard;
   final bool dexDumpEmpty;
+  final bool sessionLogs;
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final calls = <String>[];
   final lastArgs = <String, Map<String, dynamic>?>{};
@@ -125,17 +126,46 @@ class _FakeBridge implements CoreBridge {
         };
       case 'recordList':
         return {'items': []};
+      case 'logSessions':
+        if (!sessionLogs) return {'sessions': []};
+        return {
+          'sessions': [
+            {
+              'id': 7, 'pkg': 'com.demo.one', 'pid': 4321, 'processName': 'com.demo.one',
+              'startedAt': 1766300000000, 'endedAt': 0, 'endType': 'RUNNING', 'endReason': '',
+              'active': true, 'scripts': ['ssl.js'],
+              'counts': {'debug': 0, 'info': 1, 'warn': 0, 'error': 1, 'fatal': 0, 'total': 2},
+            },
+            {
+              'id': 6, 'pkg': 'com.demo.one', 'pid': 4100, 'processName': 'com.demo.one',
+              'startedAt': 1766299000000, 'endedAt': 1766299060000, 'endType': 'CRASH',
+              'endReason': 'signal 11', 'active': false, 'scripts': ['ssl.js', 'other.js'],
+              'counts': {'debug': 0, 'info': 1, 'warn': 0, 'error': 0, 'fatal': 1, 'total': 2},
+            },
+          ],
+        };
+      case 'logExport':
+        return {'ok': true, 'shared': true, 'name': 'andhook-test.txt', 'content': 'exported'};
       case 'logList':
-        final all = [
-          {'id': 1, 'ts': 1766300000000, 'pkg': 'com.demo.one', 'script': 'ssl.js', 'level': 'info', 'message': 'hook ready'},
-          {'id': 2, 'ts': 1766300001000, 'pkg': 'com.demo.one', 'script': 'ssl.js', 'level': 'error', 'message': 'ssl failed'},
-          {'id': 3, 'ts': 1766300002000, 'pkg': 'com.demo.one', 'script': 'other.js', 'level': 'info', 'message': 'other msg'},
-        ];
+        final all = sessionLogs
+            ? [
+                {'id': 1, 'ts': 1766300000000, 'pkg': 'com.demo.one', 'sessionId': 7, 'pid': 4321, 'script': 'ssl.js', 'source': 'script', 'level': 'info', 'message': 'hook ready'},
+                {'id': 2, 'ts': 1766300001000, 'pkg': 'com.demo.one', 'sessionId': 7, 'pid': 4321, 'script': 'ssl.js', 'source': 'script', 'level': 'error', 'message': 'ssl failed'},
+                {'id': 3, 'ts': 1766300002000, 'pkg': 'com.demo.one', 'sessionId': 6, 'pid': 4100, 'script': 'other.js', 'source': 'script', 'level': 'info', 'message': 'other msg'},
+                {'id': 4, 'ts': 1766300003000, 'pkg': 'com.demo.one', 'sessionId': 6, 'pid': 4100, 'script': 'ssl.js', 'source': 'script', 'level': 'fatal', 'message': 'fatal crash'},
+              ]
+            : [
+                {'id': 1, 'ts': 1766300000000, 'pkg': 'com.demo.one', 'script': 'ssl.js', 'level': 'info', 'message': 'hook ready'},
+                {'id': 2, 'ts': 1766300001000, 'pkg': 'com.demo.one', 'script': 'ssl.js', 'level': 'error', 'message': 'ssl failed'},
+                {'id': 3, 'ts': 1766300002000, 'pkg': 'com.demo.one', 'script': 'other.js', 'level': 'info', 'message': 'other msg'},
+              ];
         final script = args?['script'];
         final level = args?['level'];
-        return {
-          'items': all.where((e) => (script == null || e['script'] == script) && (level == null || e['level'] == level)).toList(),
-        };
+        final sid = args?['sessionId'];
+        final filtered = all.where((e) => (script == null || e['script'] == script) &&
+            (level == null || e['level'] == level) &&
+            (sid == null || (e['sessionId'] ?? 0) == sid)).toList();
+        return {'items': filtered, 'total': filtered.length, 'hasMore': false};
       case 'scriptCheck':
         final code = '${args?['code'] ?? ''}';
         if (code.contains('BROKEN')) {
@@ -439,7 +469,7 @@ void main() {
     expect(find.text('运行中'), findsOneWidget);
     expect(find.text('异常'), findsOneWidget);
     expect(find.textContaining('最近错误：SyntaxError: boom'), findsOneWidget);
-    expect(find.textContaining('PID 4321'), findsOneWidget);
+    expect(find.textContaining('PID 4321'), findsWidgets);
     expect(find.textContaining('日志 2 · 记录 1'), findsOneWidget);
 
     // "查看日志" jumps to the Logs tab pre-filtered to ssl.js.
@@ -453,7 +483,10 @@ void main() {
     expect(find.textContaining('other msg'), findsNothing);
 
     // Level filter narrows to errors.
-    await tester.tap(find.text('错误'));
+    final errorChip = find.widgetWithText(ChoiceChip, 'ERROR');
+    await tester.ensureVisible(errorChip);
+    await tester.pumpAndSettle();
+    await tester.tap(errorChip);
     await tester.pumpAndSettle();
     expect(bridge.lastArgs['logList']?['level'], 'error');
     expect(find.textContaining('ssl failed'), findsOneWidget);
@@ -468,7 +501,7 @@ void main() {
     // Inject timing dialog saves delay + process filter.
     await tester.tap(find.text('注入时机'));
     await tester.pumpAndSettle();
-    final fields = find.byType(TextField);
+    final fields = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
     await tester.enterText(fields.at(0), '5');
     await tester.enterText(fields.at(1), 'com.demo.one:*');
     await tester.tap(find.text('保存'));
@@ -483,6 +516,66 @@ void main() {
     expect(bridge.lastArgs['appSetAutoDexDump']?['autoDexDump'], isTrue);
   });
 
+
+  testWidgets('Session logs select sessions, show level badges, filter and export', (tester) async {
+    final bridge = _FakeBridge(sessionLogs: true);
+    await tester.binding.setSurfaceSize(const Size(430, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [bridgeProvider.overrideWithValue(bridge)],
+      child: const MaterialApp(home: AppDetailPage(pkg: 'com.demo.one')),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('日志'));
+    await tester.pumpAndSettle();
+    expect(find.text('会话 #7'), findsOneWidget);
+    expect(find.text('运行中'), findsWidgets);
+    expect(find.textContaining('PID 4321'), findsWidgets);
+    expect(bridge.lastArgs['logList']?['sessionId'], 7);
+    expect(find.textContaining('hook ready'), findsOneWidget);
+    expect(find.textContaining('ssl failed'), findsOneWidget);
+    expect(find.textContaining('other msg'), findsNothing);
+    expect(find.text('INFO 1'), findsOneWidget);
+    expect(find.text('ERROR 1'), findsOneWidget);
+
+    // Switch to the crashed historical session via the session picker.
+    await tester.tap(find.text('会话 #7'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择会话日志'), findsOneWidget);
+    expect(find.text('会话 #6'), findsOneWidget);
+    await tester.tap(find.text('会话 #6'));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['logList']?['sessionId'], 6);
+    expect(find.textContaining('other msg'), findsOneWidget);
+    expect(find.textContaining('fatal crash'), findsOneWidget);
+    expect(find.textContaining('hook ready'), findsNothing);
+
+    // Level filter narrows the selected session to FATAL.
+    await tester.drag(find.text('全部'), const Offset(-320, 0), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    final fatalChip = find.widgetWithText(ChoiceChip, 'FATAL');
+    expect(fatalChip, findsOneWidget);
+    await tester.tap(fatalChip);
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['logList']?['level'], 'fatal');
+    expect(find.textContaining('fatal crash'), findsOneWidget);
+    expect(find.textContaining('other msg'), findsNothing);
+    await tester.tap(find.text('重置过滤'));
+    await tester.pumpAndSettle();
+
+    // Export the selected session through the system share path.
+    await tester.tap(find.byTooltip('导出与清理'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导出当前会话日志…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('TXT 文本日志'));
+    await tester.pumpAndSettle();
+    expect(bridge.lastArgs['logExport']?['sessionId'], 6);
+    expect(bridge.lastArgs['logExport']?['format'], 'txt');
+    expect(bridge.lastArgs['logExport']?['share'], isTrue);
+    expect(find.textContaining('已打开分享面板'), findsOneWidget);
+  });
 
   testWidgets('HomeShell back guard requires two presses on Home and returns Home from other tabs', (tester) async {
     final popCalls = <String>[];

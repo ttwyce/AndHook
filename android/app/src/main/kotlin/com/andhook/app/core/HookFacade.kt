@@ -159,6 +159,8 @@ class HookFacade(private val context: Context) {
 
     fun start() {
         engineLog.pruneOldFiles()
+        val recoveredSessions = runCatching { recordSink.recoverStaleLogSessions() }.getOrDefault(0)
+        if (recoveredSessions > 0) engineLog.warn("recovered $recoveredSessions stale log session(s) from previous process")
         engineLog.info("HookFacade started (injectMode=${settings.injectMode}, endpoint=${serverManager.currentAddress()})")
         // Everything including the first status snapshot runs off the main thread: statusMap()
         // performs root detection (su) and embedded-server checks that can take seconds.
@@ -411,14 +413,29 @@ class HookFacade(private val context: Context) {
             }
         }
         "scriptTemplates" -> mapOf("templates" to ScriptTemplates.ALL.map { it.toMap() })
-        "scriptLogs" -> mapOf("items" to recordSink.queryLogs(
-            pkg = a.str("pkg").takeIf { it.isNotBlank() },
-            script = a.str("script").takeIf { it.isNotBlank() },
-            level = a.str("level").takeIf { it.isNotBlank() },
-            since = a.long("since", 0L),
-            beforeId = a.long("beforeId", 0L),
-            limit = a.int("limit", 200),
-        ))
+        "scriptLogs" -> {
+            val limit = a.int("limit", 200).coerceIn(1, 1000)
+            val items = recordSink.queryLogs(
+                pkg = a.str("pkg").takeIf { it.isNotBlank() },
+                sessionId = optionalLong(a, "sessionId"),
+                script = a.str("script").takeIf { it.isNotBlank() },
+                source = a.str("source").takeIf { it.isNotBlank() },
+                level = a.str("level").takeIf { it.isNotBlank() },
+                keyword = a.str("keyword").takeIf { it.isNotBlank() },
+                since = a.long("since", 0L),
+                beforeId = a.long("beforeId", 0L),
+                limit = limit,
+            )
+            mapOf("items" to items, "total" to recordSink.countLogs(
+                pkg = a.str("pkg").takeIf { it.isNotBlank() },
+                sessionId = optionalLong(a, "sessionId"),
+                script = a.str("script").takeIf { it.isNotBlank() },
+                source = a.str("source").takeIf { it.isNotBlank() },
+                level = a.str("level").takeIf { it.isNotBlank() },
+                keyword = a.str("keyword").takeIf { it.isNotBlank() },
+                since = a.long("since", 0L),
+            ), "hasMore" to (items.size >= limit))
+        }
 
         // ---- records & logs (M4) ----------------------------------------
         "getRecords" -> recordList(a)
@@ -432,19 +449,75 @@ class HookFacade(private val context: Context) {
         "recordClear", "clearRecords" -> {
             val pkg = a.str("pkg").takeIf { it.isNotBlank() }
             val deleted = recordSink.clear(pkg)
-            if (pkg == null) recordSink.clearLogs()
             mapOf("ok" to true, "deleted" to deleted)
         }
         "recordExport" -> recordExport(a)
-        "logList" -> mapOf("items" to recordSink.queryLogs(
-            pkg = a.str("pkg").takeIf { it.isNotBlank() },
-            script = a.str("script").takeIf { it.isNotBlank() },
-            level = a.str("level").takeIf { it.isNotBlank() },
-            since = a.long("since", 0L),
-            beforeId = a.long("beforeId", 0L),
-            limit = a.int("limit", 200),
-        ))
-        "clearLogs" -> mapOf("ok" to true, "deleted" to recordSink.clearLogs())
+        "logSessions" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            mapOf(
+                "pkg" to pkg,
+                "sessions" to recordSink.queryLogSessions(pkg, a.int("limit", 100).coerceIn(1, 500)),
+            )
+        }
+        "logList" -> {
+            val pkg = a.str("pkg").takeIf { it.isNotBlank() }
+            val sessionId = optionalLong(a, "sessionId")
+            val script = a.str("script").takeIf { it.isNotBlank() }
+            val source = a.str("source").takeIf { it.isNotBlank() }
+            val level = a.str("level").takeIf { it.isNotBlank() }
+            val keyword = a.str("keyword").takeIf { it.isNotBlank() }
+            val since = a.long("since", 0L)
+            val beforeId = a.long("beforeId", 0L)
+            val limit = a.int("limit", 200).coerceIn(1, 1000)
+            val items = recordSink.queryLogs(pkg, sessionId, script, source, level, keyword, since, beforeId, limit)
+            mapOf(
+                "items" to items,
+                "total" to recordSink.countLogs(pkg, sessionId, script, source, level, keyword, since),
+                "hasMore" to (items.size >= limit),
+            )
+        }
+        "logExport" -> logExport(a)
+        "logDelete" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            val ids = ArrayList<Long>()
+            a.optJSONArray("ids")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val id = arr.optLong(i, 0L)
+                    if (id > 0) ids.add(id)
+                }
+            }
+            val deleted = recordSink.deleteLogs(
+                pkg = pkg,
+                sessionId = optionalLong(a, "sessionId"),
+                ids = ids,
+                script = a.str("script").takeIf { it.isNotBlank() },
+                source = a.str("source").takeIf { it.isNotBlank() },
+                level = a.str("level").takeIf { it.isNotBlank() },
+                keyword = a.str("keyword").takeIf { it.isNotBlank() },
+                beforeId = a.long("beforeId", 0L),
+            )
+            mapOf("ok" to true, "deleted" to deleted)
+        }
+        "logSessionDelete" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            val sessionId = a.long("sessionId", 0L)
+            if (sessionId <= 0) throw CoreException("INVALID_ARGUMENT", "sessionId required", "请选择历史会话")
+            val session = recordSink.getLogSession(sessionId)
+                ?: throw CoreException("NOT_FOUND", "会话不存在")
+            if (session.pkg != pkg) throw CoreException("INVALID_ARGUMENT", "会话不属于该应用")
+            if (session.active) {
+                throw CoreException("SESSION_ACTIVE", "当前会话仍在运行", "请使用“清空当前会话日志”，或先断开注入")
+            }
+            recordSink.deleteLogSession(pkg, sessionId)
+        }
+        "clearLogs" -> {
+            val pkg = a.str("pkg").trim()
+            requirePkg(pkg)
+            recordSink.clearLogs(pkg)
+        }
         "getEngineLogs" -> mapOf("items" to engineLog.query(
             pkg = a.str("pkg").takeIf { it.isNotBlank() },
             script = a.str("script").takeIf { it.isNotBlank() },
@@ -1488,6 +1561,75 @@ class HookFacade(private val context: Context) {
         }
         val ok = items.all { it["ok"] == true }
         return mapOf("ok" to ok, "check" to check, "items" to items, "time" to System.currentTimeMillis())
+    }
+
+    private fun optionalLong(a: JSONObject, key: String): Long? =
+        if (a.has(key) && !a.isNull(key)) a.long(key, 0L) else null
+
+    /** Exports session / filtered app logs as TXT or JSONL; optionally writes + shares a file. */
+    private fun logExport(a: JSONObject): Map<String, Any?> {
+        val pkg = a.str("pkg").trim()
+        requirePkg(pkg)
+        val format = if (a.str("format", "txt").trim().lowercase() == "jsonl") "jsonl" else "txt"
+        val appName = configStore.getAppConfig(pkg)?.appName?.takeIf { it.isNotBlank() }
+            ?: runCatching { appRepo.labelOf(pkg) }.getOrDefault(pkg).ifBlank { pkg }
+        val res = recordSink.exportLogs(
+            pkg = pkg,
+            appName = appName,
+            sessionId = optionalLong(a, "sessionId"),
+            script = a.str("script").takeIf { it.isNotBlank() },
+            source = a.str("source").takeIf { it.isNotBlank() },
+            level = a.str("level").takeIf { it.isNotBlank() },
+            keyword = a.str("keyword").takeIf { it.isNotBlank() },
+            format = format,
+        ).toMutableMap()
+        val content = res["content"] as? String ?: ""
+        val filename = res["filename"] as? String ?: LogExport.fileName(pkg, optionalLong(a, "sessionId"), format, System.currentTimeMillis())
+        res["name"] = filename
+        res["bytes"] = content.toByteArray().size
+        res["shared"] = false
+        res["shareError"] = ""
+        if (a.bool("share", true)) {
+            val dir = File(appContext.cacheDir, "log_exports").apply { mkdirs() }
+            val file = File(dir, filename)
+            file.writeText(content)
+            val shareError = StringBuilder()
+            val shared = runCatching { shareLogExportFile(file, format) }.getOrElse {
+                shareError.append(it.message ?: it.toString())
+                false
+            }
+            pruneLogExportFiles(dir)
+            res["file"] = file.absolutePath
+            res["shared"] = shared
+            res["shareError"] = shareError.toString()
+        }
+        return res
+    }
+
+    private fun pruneLogExportFiles(dir: File) {
+        val files = dir.listFiles { f -> f.isFile && f.name.startsWith("andhook-") } ?: return
+        files.sortedByDescending { it.lastModified() }.drop(12).forEach { runCatching { it.delete() } }
+    }
+
+    private fun shareLogExportFile(file: File, format: String): Boolean {
+        val uri = Uri.parse(
+            "content://${appContext.packageName}.logs/${Uri.encode("logs")}/${Uri.encode(file.name)}"
+        )
+        val mime = if (format == "jsonl") "application/x-ndjson" else "text/plain"
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_SUBJECT, "AndHook 会话日志")
+            putExtra(Intent.EXTRA_TEXT, "AndHook 会话日志 ${file.name}")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(appContext.contentResolver, "AndHook session logs", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "分享 AndHook 日志").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        appContext.startActivity(chooser)
+        return true
     }
 
     /** Builds a redacted diagnostics bundle, writes it to cache and opens the Android share sheet. */

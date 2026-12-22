@@ -1,6 +1,6 @@
 # AndHook 设计文档（Flutter）
 
-> 版本 v0.2.26 · 2026-12-21
+> 版本 v0.2.27 · 2026-12-22
 > 参考产品：SimpleHook（Xposed 模块，配置驱动 Java Hook + 记录 + 扩展 + 导出）
 > 定位：Android 上的 **Frida 能力管理器** —— 配置化 Hook + Frida 脚本管理 + 双注入源 + 持久化 + **内置 MCP 控制面**
 
@@ -171,7 +171,7 @@ AndHook
 | 操作 | 新建（模板）、导入（文件/粘贴）、编辑、重命名、删除、启用/停用 |
 | 多脚本 | **同一目标可同时启用多个脚本**（比 SimpleHook 强）；单脚本失败不影响其它 |
 | 热重载 | 保存/开关变化 → 对当前 session 卸载旧脚本 → 重新装载（无需重启目标） |
-| 日志 | `console.log` / `send` → 记录面板，按脚本名过滤 |
+| 日志 | `console.log` / `send` / 会话事件按注入会话归档；五级分级样式，支持按会话、脚本、来源、级别、关键字筛选及导出/删除 |
 | 模板 | SSL pinning 绕过、Java Hook、native Hook、空脚本 |
 | prelude | 加载用户脚本前自动注入 `frida-java-bridge` bundle（Frida 17 无全局 `Java`） |
 
@@ -233,6 +233,15 @@ Record {
 - **导出**：JSON / JSONL / 分享
 - **清空**：单包清空 / 全部清空
 - **悬浮窗**（可选）：WindowManager overlay 实时滚动（需要 `SYSTEM_ALERT_WINDOW` 或 su）
+
+#### 日志（会话级 + 五级分级）
+
+- **会话模型**：每次 Frida attach/spawn 创建一条 `log_sessions` 记录（`pkg, pid, process_name, frida_session_id, started_at, ended_at, end_type, end_reason, crash_record_id, scripts`）；`end_type` 为 `RUNNING / EXIT / CRASH / DETACHED / SERVICE_RESTART`（旧数据聚合为 `LEGACY`）。服务启动时把残留 `RUNNING` 会话标记为 `SERVICE_RESTART` 并写入一条结束日志。
+- **日志行**：`logs` 表扩展 `session_id, pid, source(session|script|engine), extra`。`session_id=0` 的旧日志不迁移、不丢弃，在会话列表中显示为“历史日志（未关联会话）”桶。
+- **级别归一化**：`debug`（含 trace/verbose）、`info`、`warn`（warning）、`error`（exception/severe）、`fatal`（critical/assert/wtf）。亮/暗主题下各有颜色、图标、徽标；日志正文不整行染色，采用左侧等级色条，`fatal` 额外高亮。
+- **界面**：会话卡片显示当前/选中会话、状态、PID、时长、脚本与各级计数；点击可切换全部会话或单会话。支持级别标签、关键字搜索、脚本/来源筛选面板、游标分页与跟随最新；暂停时显示新日志提示；日志详情可复制。
+- **导出与删除**：导出 TXT（含头部元数据）或 JSONL，经 `LogShareProvider` 分享；删除需二次确认并显示范围。可删除单会话、筛选结果或清空应用日志；运行中会话条目保留，只清空其日志；任何日志清理都不删除 `records` 中的 `CRASH` / `EXIT` 审计记录。
+- **MCP**：`log_list` 支持会话/来源/级别/关键字/游标筛选；新增 `log_sessions`、`log_export`、`log_delete`、`log_session_delete`。危险删除必须 `confirm:true`，`log_export` 不触发系统分享。
 
 ### 3.8 工具
 
@@ -528,7 +537,7 @@ Record {
 | `extension_patch` | `{pkg, patch}` | 部分更新（只改传入字段） |
 | `extension_options` | — | 配置项元数据（key/group/type/default/说明/是否已实现） |
 
-#### F. 记录与日志（7）
+#### F. 记录与日志（11）
 
 | 工具 | 入参 | 返回 |
 |---|---|---|
@@ -538,7 +547,11 @@ Record {
 | `record_set_state` | `{ids[], field:"read"\|"marked", value}` | 批量标记 |
 | `record_delete` | `{pkg?, type?, beforeId?, ids?, maxAffected≤500}` | 有界删除 |
 | `record_clear` | `{pkg?}` | 清空（危险，需 `confirm:true`） |
-| `log_list` | `{pkg?, script?, since?, beforeId?, limit?}` | 引擎/脚本日志（console.log / error / attach 事件） |
+| `log_list` | `{pkg?, sessionId?, script?, source?, level?, keyword?, since?, beforeId?, limit?}` | 会话/脚本/引擎日志（最新在前，返回 items/total/hasMore） |
+| `log_sessions` | `{pkg, limit?}` | 注入会话列表（PID/进程/起止/结束类型原因/脚本/分级计数，含历史桶 id=0） |
+| `log_export` | `{pkg, sessionId?, script?, source?, level?, keyword?, format?}` | 导出 TXT 或 JSONL 文本（MCP 不打开系统分享） |
+| `log_delete` | `{pkg, sessionId?, script?, source?, level?, keyword?, beforeId?, ids?, confirm:true}` | 按范围删除日志（不影响 CRASH/EXIT） |
+| `log_session_delete` | `{pkg, sessionId, confirm:true}` | 删除已结束会话及其日志（运行中拒绝） |
 
 #### G. 抓包式查询（复用 Frida 网络 Hook，可选阶段 M6）（2）
 
@@ -589,7 +602,7 @@ Record {
 |---|---|
 | 监听 | 默认 `127.0.0.1`；LAN 访问需显式开启（设置开关 + 提示风险） |
 | 鉴权 | Bearer token（48 hex），常量时间比较；失败 401 + 限速（10 次/分/IP） |
-| 危险工具 | `record_clear`、`config_import(replace)`、`script_delete` 需 `confirm:true` |
+| 危险工具 | `record_clear`、`log_delete`、`log_session_delete`、`config_import(replace)`、`script_delete` 需 `confirm:true` |
 | 不提供 | shell 执行、任意文件读写、su 任意命令 |
 | 审计 | 调用日志（方法/耗时/成功失败），保留 7 天 |
 
@@ -928,5 +941,5 @@ jobs:
 | 注入源 | LSPosed 框架 | 外接 frida-server / 内置 frida-server |
 | 持久化 | 框架作用域 + 重启目标 | + 自动重挂 + 崩溃/退出审计 + 开机自启 |
 | UI 技术 | Kotlin + Compose | **Flutter** |
-| MCP 控制面 | ❌ | ✅ 内置 streamable-http，约 42 个工具 |
+| MCP 控制面 | ❌ | ✅ 内置 streamable-http，56 个工具 |
 | AI/自动化驱动 | ❌ | ✅ Operit 等 MCP 客户端直连 |

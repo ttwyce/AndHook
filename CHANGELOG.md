@@ -2,6 +2,15 @@
 
 All notable changes to AndHook are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.2.27] — 2026-12-22
+
+- **日志系统重构：按注入会话组织、五级分级配色、筛选/导出/删除，并扩展 MCP 日志工具**:
+  - **会话日志模型**：每次 Frida attach/spawn 创建 `log_sessions` 记录（会话 ID、PID、进程名、开始/结束时间、结束类型 `RUNNING/EXIT/CRASH/DETACHED/SERVICE_RESTART`、结束原因、关联 `CRASH/EXIT` 记录 ID、脚本列表）；日志行新增 `session_id/pid/source(session|script|engine)/extra`。数据库升级到 v2，通过 `ALTER TABLE` 迁移并保留旧日志；旧日志 `session_id=0` 归入“历史日志（未关联会话）”桶；服务启动时把残留 `RUNNING` 会话标记为 `SERVICE_RESTART` 并写入结束日志。
+  - **五级日志**：统一归一化 `debug/info/warn/error/fatal`（trace/verbose→debug，warning→warn，exception/severe→error，critical/assert/wtf→fatal）；新增共享日志样式与徽标组件，亮/暗主题下五级各有颜色、图标和徽标，日志正文不整行染色，改用左侧等级色条并对 fatal 高亮；软件内引擎日志页也复用同一套样式。
+  - **会话日志界面**：应用详情“日志”Tab 重写为会话视图。会话卡片显示当前/选中会话与运行状态、PID、时长、脚本和各级计数，点击打开会话选择列表（全部会话或单会话）；支持五级标签、关键字搜索、脚本/来源筛选面板、历史日志游标分页、跟随最新及暂停后的新日志提示、日志详情复制。导出可选 TXT（带头部元数据）或 JSONL，通过系统分享面板发送；支持删除会话、删除筛选结果、清空当前会话或应用日志，均二次确认并显示精确范围。运行中会话不可删除条目，仅可清空日志；任何日志清理均不影响记录中心的 `CRASH/EXIT` 审计记录；应用详情旧“清空日志”不再全局清空。
+  - **MCP 扩展至 56 个工具**：`log_list` 增加 `sessionId/source/level/keyword` 筛选，返回 `items/total/hasMore`；新增 `log_sessions`、`log_export`、`log_delete`（需 `confirm:true`）、`log_session_delete`（需 `confirm:true`，拒绝运行中会话）；`record_clear` 不再顺带清空日志。
+  - **测试与发布**：新增 `LogExportTest` 覆盖级别归一化、TXT/JSONL 格式、文件名与脚本快照解析；补充 RecordQuery 会话/筛选/删除 SQL 与 MCP 日志工具委派/确认校验；新增 Flutter 会话日志选择/级别筛选/导出交互测试。Kotlin **169 个测试全部通过**，Flutter **42 个测试全部通过**，`flutter analyze` 无问题。版本升至 `0.2.27`（`pubspec.yaml` 0.2.27+29），MCP 工具数 56。
+
 ## [0.2.26] — 2026-12-22
 
 - **彻底移除熔断与基于崩溃的自动注入暂停，只保留详细 CRASH / EXIT 记录**:

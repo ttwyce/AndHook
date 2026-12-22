@@ -2,12 +2,12 @@
 
 AndHook embeds a local [Model Context Protocol](https://modelcontextprotocol.io) server inside the Kotlin foreground service. Every UI action talks to the same `HookFacade` as the MCP tools, so anything you can do in the app can be automated from an MCP client.
 
-- **Version:** `0.2.26`
+- **Version:** `0.2.27`
 - **Endpoint:** `http://127.0.0.1:18082/mcp` (default; change port / enable LAN in Settings → MCP)
 - **Transport:** streamable HTTP, JSON-RPC 2.0 over `POST /mcp` (stateless; no SSE stream, no `Mcp-Session-Id` required)
 - **Protocol versions:** `2025-03-26` (preferred), compatible with `2025-06-18` and `2024-11-05` (negotiated from `initialize.params.protocolVersion`)
 - **Auth:** `Authorization: Bearer <48-hex token>`
-- **Tools:** 52
+- **Tools:** 56
 
 ## Enabling & token
 
@@ -25,7 +25,7 @@ In CI/automation, read it from the app's Settings → MCP panel and pass it as `
 | `GET` | `/mcp` | Bearer | `405 Method Not Allowed` — SSE streaming is not supported; use POST. |
 | `DELETE` | `/mcp` | Bearer | `200` stateless session-termination acknowledgement. |
 | `OPTIONS` | `/mcp` | — | `204 No Content` (CORS preflight headers). |
-| `GET` | `/health` | — | `200 {"status":"ok","version":"0.2.18"}` liveness probe. |
+| `GET` | `/health` | — | `200 {"status":"ok","version":"0.2.27"}` liveness probe. |
 
 Every response includes `Connection: close`. Limits and protections:
 
@@ -47,7 +47,7 @@ Bodies may be `Content-Length` or `Transfer-Encoding: chunked`. Request `Content
 | `initialize` | Returns `protocolVersion`, `capabilities` (`tools`, `resources`, `prompts`), `serverInfo {name:"andhook-mcp", version}` and usage `instructions`. Unknown requested versions fall back to `2025-03-26`. |
 | `notifications/initialized` (any `notifications/*`) | No response. |
 | `ping` | `{}` |
-| `tools/list` | `{tools:[{name,title,description,inputSchema}]}` for all 52 tools. |
+| `tools/list` | `{tools:[{name,title,description,inputSchema}]}` for all 56 tools. |
 | `tools/call` | `params: {name, arguments}` → result below. Unknown tool → JSON-RPC `-32602`. |
 | `resources/list`, `resources/templates/list`, `prompts/list` | Empty arrays (declared for client compatibility). |
 | anything else | `-32601 Method not found` |
@@ -118,7 +118,7 @@ curl -s $URL -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
   "params":{"name":"app_set_enabled","arguments":{"pkg":"com.example.app","enabled":true}}}'
 ```
 
-## Tool reference (52)
+## Tool reference (56)
 
 Params are passed as `arguments`. Paths and types below mirror each tool's `inputSchema`; use `tools/list` for the authoritative machine-readable schema.
 
@@ -183,7 +183,7 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 | `extension_patch` | Deep-merge patch into `ExtensionConfig` | `pkg`, `patch` |
 | `extension_options` | Catalog metadata (key, group, title, description, implemented, default) | — |
 
-### F. Records & logs (7)
+### F. Records & logs (11)
 
 | Tool | Description | Key arguments |
 |---|---|---|
@@ -193,7 +193,11 @@ Params are passed as `arguments`. Paths and types below mirror each tool's `inpu
 | `record_set_state` | Batch set `read` / `marked` | `ids[]`, `field: "read"\|"marked"`, `value` |
 | `record_delete` | Delete by ids or by filter, bounded to 500 per call | `ids?` or `pkg?`/`type?`/`beforeId?`, `maxAffected?` |
 | `record_clear` | Clear records — **requires `confirm: true`** | `pkg?`, `confirm` |
-| `log_list` | Engine/script logs (console.log / error / attach events) | `pkg?`, `script?`, `since?`, `beforeId?`, `limit?` (default 20, max 100) |
+| `log_list` | Session/script/engine logs, newest first; `total` ignores the `beforeId` cursor. Returns `items`, `total`, `hasMore` | `pkg?`, `sessionId?`, `script?`, `source?` (`session`\|`script`\|`engine`), `level?` (`debug`\|`info`\|`warn`\|`error`\|`fatal`), `keyword?`, `since?`, `beforeId?`, `limit?` (default 20, max 100) |
+| `log_sessions` | Injection sessions for an app: PID, process, start/end time, end type/reason, crash record id, scripts and per-level counts; includes a synthetic `id:0` legacy bucket | `pkg`, `limit?` (default 50, max 500) |
+| `log_export` | Export a session or filtered app logs as TXT or JSONL text; never opens the system share sheet from MCP (`share:false`) | `pkg`, `sessionId?`, `script?`, `source?`, `level?`, `keyword?`, `format?` (`txt`\|`jsonl`) |
+| `log_delete` | Delete logs by app/session/filter or ids — **requires `confirm: true`**; does not touch `CRASH`/`EXIT` records | `pkg`, `sessionId?`, `script?`, `source?`, `level?`, `keyword?`, `beforeId?`, `ids?`, `confirm` |
+| `log_session_delete` | Delete a finished session and its logs — **requires `confirm: true`**; running sessions are rejected and `CRASH`/`EXIT` records are untouched | `pkg`, `sessionId`, `confirm` |
 
 ### G. Network capture (4)
 

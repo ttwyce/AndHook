@@ -16,13 +16,17 @@ class ScriptLogTest {
         assertNull(p.record)
         assertEquals("hello from qjs", p.log?.message)
         assertEquals("info", p.log?.level)
+        assertEquals("debug", ScriptLog.parse("""{"type":"log","level":"trace","payload":"t"}""").log?.level)
+        assertEquals("warn", ScriptLog.parse("""{"type":"log","level":"warning","payload":"w"}""").log?.level)
+        assertEquals("error", ScriptLog.parse("""{"type":"log","level":"severe","payload":"e"}""").log?.level)
+        assertEquals("fatal", ScriptLog.parse("""{"type":"log","level":"wtf","payload":"f"}""").log?.level)
 
         val warn = ScriptLog.parse("""{"type":"log","level":"warning","payload":"careful"}""")
         assertEquals("warn", warn.log?.level)
 
         val objPayload = ScriptLog.parse("""{"type":"log","level":"debug","payload":{"a":1}}""")
         assertEquals("{\"a\":1}", objPayload.log?.message)
-        assertEquals("info", objPayload.log?.level)
+        assertEquals("debug", objPayload.log?.level)
     }
 
     @Test

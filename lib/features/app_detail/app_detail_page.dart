@@ -13,6 +13,7 @@ import '../../core/state/providers.dart';
 import '../../core/script_import.dart';
 import '../../core/widgets/common.dart';
 import '../records/record_detail.dart';
+import '../logs/session_logs_tab.dart';
 
 class AppDetailPage extends ConsumerStatefulWidget {
   const AppDetailPage({super.key, required this.pkg});
@@ -29,7 +30,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   Map<String, dynamic> _extValues = {};
   Map<String, dynamic> _extCatalog = {};
   List<Record> _records = [];
-  List<LogLine> _logs = [];
   bool _loading = true;
   String? _error;
   String? _action;
@@ -37,7 +37,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   StreamSubscription<Map<String, dynamic>>? _sub;
   late final TabController _tabs;
   String _logScriptFilter = '';
-  String _logLevelFilter = '';
+  final _logsTabKey = GlobalKey<SessionLogsTabState>();
   String _recordScriptFilter = '';
   int _tabIndex = 0;
   int _lastActivityTab = 0;
@@ -47,11 +47,8 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   bool _coreRefetch = false;
   bool _recordsFetching = false;
   bool _recordsRefetch = false;
-  bool _logsFetching = false;
-  bool _logsRefetch = false;
   bool _pendingCore = false;
   bool _pendingRecords = false;
-  bool _pendingLogs = false;
 
   String get pkg => widget.pkg;
 
@@ -63,16 +60,14 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
     _loadCore();
     _sub = ref.read(bridgeProvider).events.listen((ev) {
       final t = ev['type'];
-      if (t != 'status' && t != 'record' && t != 'log' && t != 'detached' && t != 'net') return;
+      if (t != 'status' && t != 'record' && t != 'detached' && t != 'net') return;
       final data = ev['data'];
       final evPkg = data is Map ? data['pkg'] : null;
       if (evPkg != null && evPkg != pkg && t != 'status') return;
       if (t == 'status' || t == 'detached') {
-        _scheduleEventRefresh(core: true, records: _tabs.index == 3, logs: _tabs.index == 4);
+        _scheduleEventRefresh(core: true, records: _tabs.index == 3);
       } else if (t == 'record' || t == 'net') {
         if (_tabs.index == 3) _scheduleEventRefresh(records: true);
-      } else if (t == 'log') {
-        if (_tabs.index == 4) _scheduleEventRefresh(logs: true);
       }
     });
   }
@@ -95,29 +90,21 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
     }
     if (idx == _lastActivityTab) return;
     _lastActivityTab = idx;
-    if (idx == 3) {
-      _loadRecords();
-    } else if (idx == 4) {
-      _loadLogs();
-    }
+    if (idx == 3) _loadRecords();
   }
 
-  void _scheduleEventRefresh({bool core = false, bool records = false, bool logs = false}) {
+  void _scheduleEventRefresh({bool core = false, bool records = false}) {
     if (core) _pendingCore = true;
     if (records) _pendingRecords = true;
-    if (logs) _pendingLogs = true;
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 600), () {
       if (!mounted) return;
       final runCore = _pendingCore;
       final runRecords = _pendingRecords;
-      final runLogs = _pendingLogs;
       _pendingCore = false;
       _pendingRecords = false;
-      _pendingLogs = false;
       if (runCore) _loadCore(silent: true);
       if (runRecords) _loadRecords();
-      if (runLogs) _loadLogs();
     });
   }
 
@@ -131,7 +118,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   }
 
   /// Loads only the data needed to render the header and the first three tabs.
-  /// Records/logs are fetched lazily when their tab is opened.
+  /// Records are fetched lazily on first open; logs are loaded by SessionLogsTab when active.
   Future<void> _loadCore({bool silent = false}) async {
     if (_coreFetching) {
       _coreRefetch = true;
@@ -218,31 +205,6 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
       // Keep the previous list on transient failures.
     } finally {
       _recordsFetching = false;
-    }
-  }
-
-  Future<void> _loadLogs() async {
-    if (_logsFetching) {
-      _logsRefetch = true;
-      return;
-    }
-    _logsFetching = true;
-    try {
-      do {
-        _logsRefetch = false;
-        final r = asMap(await ref.read(bridgeProvider).invoke('logList', {
-          'pkg': pkg,
-          'limit': 100,
-          if (_logScriptFilter.isNotEmpty) 'script': _logScriptFilter,
-          if (_logLevelFilter.isNotEmpty) 'level': _logLevelFilter,
-        }));
-        if (!mounted) return;
-        setState(() => _logs = asMapList(r['items']).map(LogLine.fromJson).toList());
-      } while (_logsRefetch && mounted);
-    } catch (_) {
-      // Keep the previous list on transient failures.
-    } finally {
-      _logsFetching = false;
     }
   }
 
@@ -472,12 +434,10 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
   void _openScriptLogs(String name) {
     setState(() {
       _logScriptFilter = name;
-      _logLevelFilter = '';
       _recordScriptFilter = name;
     });
-    final alreadyOnLogs = _tabs.index == 4;
+    _logsTabKey.currentState?.applyScriptFilter(name);
     _tabs.animateTo(4);
-    if (alreadyOnLogs) _loadLogs();
   }
 
   Future<void> _deleteScript(Script s) async {
@@ -673,7 +633,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
               onPressed: () {
                 _loadCore(silent: true);
                 if (_tabs.index == 3) _loadRecords();
-                if (_tabs.index == 4) _loadLogs();
+                if (_tabs.index == 4) _logsTabKey.currentState?.refresh();
               },
             ),
           ],
@@ -705,7 +665,13 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
                             _scriptsTab(context, s),
                             _extensionsTab(context, s),
                             _recordsTab(context, s),
-                            _logsTab(context, s),
+                            SessionLogsTab(
+                              key: _logsTabKey,
+                              pkg: pkg,
+                              active: _tabIndex == 4,
+                              initialScriptFilter: _logScriptFilter,
+                              scriptNames: _scripts.map((e) => e.name).toList(),
+                            ),
                           ],
                         ),
                       ),
@@ -1185,130 +1151,7 @@ class _AppDetailPageState extends ConsumerState<AppDetailPage> with SingleTicker
       ),
     ]);
   }
-
-  void _setLogFilter({String? script, String? level}) {
-    final nextScript = script ?? _logScriptFilter;
-    final nextLevel = level ?? _logLevelFilter;
-    if (nextScript == _logScriptFilter && nextLevel == _logLevelFilter) return;
-    setState(() {
-      _logScriptFilter = nextScript;
-      _logLevelFilter = nextLevel;
-    });
-    _loadLogs();
-  }
-
-  Widget _logsTab(BuildContext context, S s) {
-    final scheme = Theme.of(context).colorScheme;
-    final logs = List<LogLine>.of(_logs);
-    final scriptNames = <String>{
-      for (final sc in _scripts) sc.name,
-      for (final l in logs)
-        if (l.script.isNotEmpty) l.script,
-      if (_logScriptFilter.isNotEmpty) _logScriptFilter,
-    }.toList()..sort();
-    final filterActive = _logScriptFilter.isNotEmpty || _logLevelFilter.isNotEmpty;
-    const levels = [('', '全部级别'), ('error', '错误'), ('warn', '警告'), ('info', '信息')];
-    return Column(children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-        child: Row(children: [
-          Text(
-            '${logs.length} 条日志${filterActive ? '（已过滤）' : ''}',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          if (filterActive)
-            TextButton(
-              onPressed: () => _setLogFilter(script: '', level: ''),
-              child: const Text('重置过滤', style: TextStyle(fontSize: 12)),
-            ),
-          const Spacer(),
-          TextButton.icon(
-            icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-            label: Text(s.t('清空日志', 'Clear logs')),
-            onPressed: () async {
-              final ok = await confirmDialog(context, '清空全部脚本日志？', destructive: true);
-              if (!ok) return;
-              await _invoke('clearLogs', {});
-              await _loadLogs();
-              await _loadCore(silent: true);
-            },
-          ),
-        ]),
-      ),
-      SizedBox(
-        height: 38,
-        child: ListView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
-              child: ChoiceChip(
-                label: const Text('全部脚本', style: TextStyle(fontSize: 12)),
-                visualDensity: VisualDensity.compact,
-                selected: _logScriptFilter.isEmpty,
-                onSelected: (_) => _setLogFilter(script: ''),
-              ),
-            ),
-            for (final name in scriptNames)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: ChoiceChip(
-                  label: Text(name, style: const TextStyle(fontSize: 12)),
-                  visualDensity: VisualDensity.compact,
-                  selected: _logScriptFilter == name,
-                  onSelected: (_) => _setLogFilter(script: name),
-                ),
-              ),
-          ],
-        ),
-      ),
-      SizedBox(
-        height: 36,
-        child: ListView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          children: [
-            for (final lv in levels)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: ChoiceChip(
-                  label: Text(lv.$2, style: const TextStyle(fontSize: 12)),
-                  visualDensity: VisualDensity.compact,
-                  selected: _logLevelFilter == lv.$1,
-                  onSelected: (_) => _setLogFilter(level: lv.$1),
-                ),
-              ),
-          ],
-        ),
-      ),
-      Expanded(
-        child: logs.isEmpty
-            ? EmptyState(
-                icon: Icons.article_outlined,
-                title: filterActive ? '当前过滤条件下暂无日志' : s.t('暂无日志', 'No logs'),
-                subtitle: filterActive
-                    ? '脚本：${_logScriptFilter.isEmpty ? '全部' : _logScriptFilter} · 级别：${_logLevelFilter.isEmpty ? '全部' : _logLevelFilter}'
-                    : '',
-              )
-            : ListView.builder(
-                padding: const EdgeInsets.only(bottom: 24),
-                itemCount: logs.length,
-                itemBuilder: (ctx, i) {
-                  final l = logs[i];
-                  final err = l.level == 'error';
-                  return ListTile(
-                    dense: true,
-                    title: SelectableText(l.message, style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: err ? scheme.error : null)),
-                    subtitle: Text('${formatTime(l.ts)} · ${l.script} · ${l.level}', style: const TextStyle(fontSize: 10)),
-                  );
-                },
-              ),
-      ),
-    ]);
-  }
 }
-
 
 class _InjectTimingDialog extends StatefulWidget {
   const _InjectTimingDialog({required this.delaySec, required this.processFilter});

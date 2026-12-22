@@ -69,7 +69,7 @@ class FacadeLanes(
             "extensionGet", "extensionOptions",
             "listScripts", "scriptGet", "scriptCheck", "scriptStatus", "scriptTemplates", "scriptLogs",
             "getRecords", "recordList", "recordGet", "recordStats", "recordExport",
-            "logList", "getEngineLogs",
+            "logList", "logSessions", "logExport", "getEngineLogs",
             "dexFiles", "dexParse", "dexDumpProfiles", "dexDumpList", "dexDumpParse", "smaliParse",
             "netCaptureStatus", "netList", "netBody",
             "configExport", "deviceInfo", "mcpInfo", "diagnosticsExport", "diagRun",

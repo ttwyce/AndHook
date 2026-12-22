@@ -327,10 +327,41 @@ class McpTools(
             if (a.has("pkg")) args.put("pkg", a.optString("pkg"))
             call("recordClear", args)
         })
-        add(Tool("log_list", "日志列表", "引擎/脚本日志（console.log / error / attach 事件）", schema(props = {
-            put("pkg", str("应用包名")); put("script", str("脚本名")); put("since", integer("起始时间戳(ms)", 0, Long.MAX_VALUE))
+        add(Tool("log_list", "日志列表", "会话/脚本/引擎日志，支持按会话、脚本、来源、级别与关键字筛选（最新在前）", schema(props = {
+            put("pkg", str("应用包名")); put("sessionId", integer("会话日志 ID（0 = 未关联会话的历史日志）", 0, Long.MAX_VALUE))
+            put("script", str("脚本名")); put("source", str("来源", enumValues = listOf("session", "script", "engine")))
+            put("level", str("级别", enumValues = listOf("debug", "info", "warn", "error", "fatal")))
+            put("keyword", str("关键字（匹配消息/脚本/extra）")); put("since", integer("起始时间戳(ms)", 0, Long.MAX_VALUE))
             put("beforeId", integer("游标：只返回 id 小于该值的日志", 0, Long.MAX_VALUE)); put("limit", integer("每页数量（默认 20，最大 100）", 1, 100))
         })) { a -> call("logList", clampLimit(a, 20, 100)) })
+        add(Tool("log_sessions", "会话日志列表", "某个应用的注入会话列表：PID、进程名、起止时间、结束类型/原因、脚本和各级日志数量", schema(required = listOf("pkg"), props = {
+            put("pkg", str("应用包名")); put("limit", integer("最多返回会话数（默认 50，最大 500）", 1, 500))
+        })) { a -> call("logSessions", clampLimit(a, 50, 500)) })
+        add(Tool("log_export", "导出日志", "导出会话或筛选后的应用日志，返回 TXT 或 JSONL 文本（不打开系统分享面板）", schema(required = listOf("pkg"), props = {
+            put("pkg", str("应用包名")); put("sessionId", integer("会话日志 ID（省略则整个应用）", 0, Long.MAX_VALUE))
+            put("script", str("脚本名")); put("source", str("来源", enumValues = listOf("session", "script", "engine")))
+            put("level", str("级别", enumValues = listOf("debug", "info", "warn", "error", "fatal")))
+            put("keyword", str("关键字")); put("format", str("导出格式", enumValues = listOf("txt", "jsonl")))
+        })) { a ->
+            val args = clampLimit(a, 50, 500).put("share", false)
+            call("logExport", args)
+        })
+        add(Tool("log_delete", "删除日志", "按应用/会话/筛选条件删除日志（危险操作，需要 confirm:true；不影响 CRASH/EXIT 记录）", schema(required = listOf("pkg"), props = {
+            put("pkg", str("应用包名")); put("sessionId", integer("只删除该会话的日志（省略则按其他筛选）", 0, Long.MAX_VALUE))
+            put("script", str("脚本名")); put("source", str("来源", enumValues = listOf("session", "script", "engine")))
+            put("level", str("级别", enumValues = listOf("debug", "info", "warn", "error", "fatal")))
+            put("keyword", str("关键字")); put("beforeId", integer("只删除 id 小于该值的日志", 0, Long.MAX_VALUE))
+            put("ids", arr("指定日志 ID 列表", "integer")); put("confirm", bool("确认删除"))
+        })) { a ->
+            requireConfirm(a, "log_delete")
+            call("logDelete", JSONObject(a.toString()))
+        })
+        add(Tool("log_session_delete", "删除历史会话", "删除已结束会话及其日志（危险操作，需要 confirm:true；不影响 CRASH/EXIT 记录）", schema(required = listOf("pkg", "sessionId", "confirm"), props = {
+            put("pkg", str("应用包名")); put("sessionId", integer("已结束的会话日志 ID", 1, Long.MAX_VALUE)); put("confirm", bool("确认删除"))
+        })) { a ->
+            requireConfirm(a, "log_session_delete")
+            call("logSessionDelete", JSONObject(a.toString()))
+        })
 
         // ---------------- G. network capture ----------------
         add(Tool("net_capture_start", "开始抓包", "为指定应用启用内置网络 Hook 采集器（okhttp/HttpURLConnection/URL）", schema(required = listOf("pkg"), props = {

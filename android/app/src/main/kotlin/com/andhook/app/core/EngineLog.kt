@@ -39,9 +39,10 @@ class EngineLog(private val dir: File, private val capacity: Int = 2000) {
     }
 
     fun log(level: String, message: String, pkg: String = "", script: String = ""): Line {
+        val normalized = LogLevels.normalize(level)
         val line = synchronized(lock) {
             seq += 1
-            Line(seq, System.currentTimeMillis(), pkg, script, level, message).also {
+            Line(seq, System.currentTimeMillis(), pkg, script, normalized, message).also {
                 ring.addLast(it)
                 while (ring.size > capacity) ring.removeFirst()
             }

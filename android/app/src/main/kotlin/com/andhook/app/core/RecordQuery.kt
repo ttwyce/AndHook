@@ -77,14 +77,37 @@ object RecordSql {
         )
     """
 
+    const val LOG_COLUMNS = "id, ts, pkg, session_id, pid, script, source, level, message, extra"
+    const val LOG_SESSIONS_TABLE = "log_sessions"
+
     const val CREATE_LOGS = """
         CREATE TABLE IF NOT EXISTS logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts INTEGER NOT NULL DEFAULT 0,
             pkg TEXT NOT NULL DEFAULT '',
+            session_id INTEGER NOT NULL DEFAULT 0,
+            pid INTEGER NOT NULL DEFAULT 0,
             script TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'script',
             level TEXT NOT NULL DEFAULT 'info',
-            message TEXT NOT NULL DEFAULT ''
+            message TEXT NOT NULL DEFAULT '',
+            extra TEXT NOT NULL DEFAULT ''
+        )
+    """
+
+    const val CREATE_LOG_SESSIONS = """
+        CREATE TABLE IF NOT EXISTS log_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pkg TEXT NOT NULL DEFAULT '',
+            pid INTEGER NOT NULL DEFAULT 0,
+            process_name TEXT NOT NULL DEFAULT '',
+            frida_session_id INTEGER NOT NULL DEFAULT 0,
+            started_at INTEGER NOT NULL DEFAULT 0,
+            ended_at INTEGER NOT NULL DEFAULT 0,
+            end_type TEXT NOT NULL DEFAULT 'RUNNING',
+            end_reason TEXT NOT NULL DEFAULT '',
+            crash_record_id INTEGER NOT NULL DEFAULT 0,
+            scripts TEXT NOT NULL DEFAULT ''
         )
     """
 
@@ -93,6 +116,8 @@ object RecordSql {
         "CREATE INDEX IF NOT EXISTS idx_records_pkg_type ON records(pkg, type)",
         "CREATE INDEX IF NOT EXISTS idx_records_time ON records(time)",
         "CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts)",
+        "CREATE INDEX IF NOT EXISTS idx_logs_pkg_session_id ON logs(pkg, session_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_log_sessions_pkg_time ON log_sessions(pkg, started_at)",
     )
 
     data class Sql(val sql: String, val args: List<String>)
@@ -187,14 +212,19 @@ object RecordSql {
         if (pkg.isNullOrBlank()) Sql("DELETE FROM $TABLE", emptyList())
         else Sql("DELETE FROM $TABLE WHERE pkg = ?", listOf(pkg))
 
-    /** Script/engine log list query; [beforeId] is a backward cursor (id < beforeId). */
-    fun logsQuery(
+    /**
+     * Shared WHERE builder for logs (list / count / export / delete). Newest-first
+     * list queries use [beforeId] as a backward cursor (id < beforeId).
+     */
+    fun logFilterWhere(
         pkg: String? = null,
+        sessionId: Long? = null,
         script: String? = null,
+        source: String? = null,
         level: String? = null,
+        keyword: String? = null,
         since: Long = 0L,
         beforeId: Long = 0L,
-        limit: Int = 200,
     ): Sql {
         val parts = ArrayList<String>()
         val args = ArrayList<String>()
@@ -202,13 +232,26 @@ object RecordSql {
             parts.add("pkg = ?")
             args.add(pkg)
         }
+        if (sessionId != null) {
+            parts.add("session_id = ?")
+            args.add(sessionId.toString())
+        }
         if (!script.isNullOrBlank()) {
             parts.add("script = ?")
             args.add(script)
         }
+        if (!source.isNullOrBlank()) {
+            parts.add("source = ?")
+            args.add(source.trim().lowercase())
+        }
         if (!level.isNullOrBlank()) {
             parts.add("level = ?")
-            args.add(level)
+            args.add(LogLevels.normalize(level))
+        }
+        if (!keyword.isNullOrBlank()) {
+            val like = "%${escapeLike(keyword.trim())}%"
+            parts.add("(message LIKE ? ESCAPE '\\' OR script LIKE ? ESCAPE '\\' OR extra LIKE ? ESCAPE '\\')")
+            repeat(3) { args.add(like) }
         }
         if (since > 0) {
             parts.add("ts >= ?")
@@ -219,13 +262,138 @@ object RecordSql {
             args.add(beforeId.toString())
         }
         val where = if (parts.isEmpty()) "1=1" else parts.joinToString(" AND ")
+        return Sql(where, args)
+    }
+
+    fun logsQuery(
+        pkg: String? = null,
+        sessionId: Long? = null,
+        script: String? = null,
+        source: String? = null,
+        level: String? = null,
+        keyword: String? = null,
+        since: Long = 0L,
+        beforeId: Long = 0L,
+        limit: Int = 200,
+    ): Sql {
+        val w = logFilterWhere(pkg, sessionId, script, source, level, keyword, since, beforeId)
         val n = limit.coerceIn(1, 1000)
-        args.add(n.toString())
         return Sql(
-            "SELECT id, ts, pkg, script, level, message FROM $LOGS_TABLE WHERE $where ORDER BY id DESC LIMIT ?",
-            args,
+            "SELECT $LOG_COLUMNS FROM $LOGS_TABLE WHERE ${w.sql} ORDER BY id DESC LIMIT ?",
+            w.args + n.toString(),
         )
     }
+
+    fun logsCount(
+        pkg: String? = null,
+        sessionId: Long? = null,
+        script: String? = null,
+        source: String? = null,
+        level: String? = null,
+        keyword: String? = null,
+        since: Long = 0L,
+        beforeId: Long = 0L,
+    ): Sql {
+        // The pagination cursor must not shrink the total shown for the current filter scope.
+        val w = logFilterWhere(pkg, sessionId, script, source, level, keyword, since, 0L)
+        return Sql("SELECT COUNT(*) FROM $LOGS_TABLE WHERE ${w.sql}", w.args)
+    }
+
+    fun logsExportQuery(
+        pkg: String? = null,
+        sessionId: Long? = null,
+        script: String? = null,
+        source: String? = null,
+        level: String? = null,
+        keyword: String? = null,
+        limit: Int = 50_000,
+    ): Sql {
+        val w = logFilterWhere(pkg, sessionId, script, source, level, keyword)
+        val n = limit.coerceIn(1, 100_000)
+        return Sql(
+            "SELECT $LOG_COLUMNS FROM $LOGS_TABLE WHERE ${w.sql} ORDER BY id ASC LIMIT ?",
+            w.args + n.toString(),
+        )
+    }
+
+    fun logsDeleteWhere(
+        pkg: String? = null,
+        sessionId: Long? = null,
+        script: String? = null,
+        source: String? = null,
+        level: String? = null,
+        keyword: String? = null,
+        beforeId: Long = 0L,
+    ): Sql {
+        val w = logFilterWhere(pkg, sessionId, script, source, level, keyword, 0L, beforeId)
+        return Sql("DELETE FROM $LOGS_TABLE WHERE ${w.sql}", w.args)
+    }
+
+    fun logsDeleteIds(pkg: String, ids: List<Long>): Sql {
+        val marks = ids.joinToString(",") { "?" }
+        return Sql(
+            "DELETE FROM $LOGS_TABLE WHERE pkg = ? AND id IN ($marks)",
+            listOf(pkg) + ids.map { it.toString() },
+        )
+    }
+
+    fun logSessionsQuery(pkg: String, limit: Int = 100, offset: Int = 0): Sql = Sql(
+        "SELECT s.id, s.pkg, s.pid, s.process_name, s.frida_session_id, s.started_at, s.ended_at, " +
+            "s.end_type, s.end_reason, s.crash_record_id, s.scripts, " +
+            "COALESCE(SUM(CASE WHEN l.level = 'debug' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN l.level = 'info' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN l.level = 'warn' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN l.level = 'error' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN l.level = 'fatal' THEN 1 ELSE 0 END), 0), " +
+            "COUNT(l.id) " +
+            "FROM $LOG_SESSIONS_TABLE s LEFT JOIN $LOGS_TABLE l ON l.session_id = s.id AND l.pkg = s.pkg " +
+            "WHERE s.pkg = ? GROUP BY s.id " +
+            "ORDER BY CASE WHEN s.end_type = 'RUNNING' THEN 0 ELSE 1 END, s.started_at DESC, s.id DESC " +
+            "LIMIT ? OFFSET ?",
+        listOf(pkg, limit.coerceIn(1, 500).toString(), offset.coerceAtLeast(0).toString()),
+    )
+
+    fun legacyLogStats(pkg: String): Sql = Sql(
+        "SELECT COALESCE(MIN(ts), 0), COALESCE(MAX(ts), 0), " +
+            "COALESCE(SUM(CASE WHEN level = 'debug' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN level = 'info' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN level = 'warn' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END), 0), " +
+            "COALESCE(SUM(CASE WHEN level = 'fatal' THEN 1 ELSE 0 END), 0), " +
+            "COUNT(*) FROM $LOGS_TABLE WHERE pkg = ? AND session_id = 0",
+        listOf(pkg),
+    )
+
+    const val RUNNING_SESSIONS = """
+        SELECT id, pkg, pid, started_at FROM log_sessions WHERE end_type = 'RUNNING'
+    """
+
+    fun recoverRunningSessions(now: Long): Sql = Sql(
+        "UPDATE log_sessions SET ended_at = ?, end_type = 'SERVICE_RESTART', end_reason = 'service_restart' " +
+            "WHERE end_type = 'RUNNING'",
+        listOf(now.toString()),
+    )
+
+    fun updateSessionScripts(id: Long, scriptsJson: String): Sql =
+        Sql("UPDATE log_sessions SET scripts = ? WHERE id = ?", listOf(scriptsJson, id.toString()))
+
+    fun finishSession(
+        id: Long,
+        endType: String,
+        endReason: String,
+        endedAt: Long,
+        crashRecordId: Long,
+    ): Sql = Sql(
+        "UPDATE log_sessions SET ended_at = ?, end_type = ?, end_reason = ?, crash_record_id = ? " +
+            "WHERE id = ? AND end_type = 'RUNNING'",
+        listOf(endedAt.toString(), endType, endReason.take(500), crashRecordId.toString(), id.toString()),
+    )
+
+    fun deleteSession(pkg: String, id: Long): Sql =
+        Sql("DELETE FROM $LOG_SESSIONS_TABLE WHERE pkg = ? AND id = ?", listOf(pkg, id.toString()))
+
+    fun deleteLogsForSession(pkg: String, sessionId: Long): Sql =
+        Sql("DELETE FROM $LOGS_TABLE WHERE pkg = ? AND session_id = ?", listOf(pkg, sessionId.toString()))
 
     fun updateState(marked: Boolean?, read: Boolean?, idCount: Int): Sql {
         val sets = ArrayList<String>()

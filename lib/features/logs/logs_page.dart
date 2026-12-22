@@ -8,8 +8,8 @@ import '../../core/bridge/core_bridge.dart';
 import '../../core/i18n.dart';
 import '../../core/models/models.dart';
 import '../../core/state/providers.dart';
-import '../../core/theme.dart';
 import '../../core/widgets/common.dart';
+import 'log_widgets.dart';
 
 /// In-app engine log viewer + one-tap diagnostics export/share.
 class LogsPage extends ConsumerStatefulWidget {
@@ -208,38 +208,13 @@ class _LogsPageState extends ConsumerState<LogsPage> {
         itemCount: _logs.length,
         itemBuilder: (ctx, i) {
           final l = _logs[i];
-          final lvl = l.level.toLowerCase();
-          final color = lvl == 'error'
-              ? scheme.error
-              : lvl == 'warn' || lvl == 'warning'
-              ? Colors.orange
-              : null;
-          return ListTile(
-            dense: true,
-            leading: Icon(
-              lvl == 'error'
-                  ? Icons.error_outline
-                  : lvl == 'warn' || lvl == 'warning'
-                  ? Icons.warning_amber
-                  : Icons.article_outlined,
-              size: 18,
-              color: color ?? scheme.outline,
-            ),
-            title: Text(
-              l.message,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 12,
-                color: color,
+          return DecoratedBox(
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.35), width: 0.5),
               ),
             ),
-            subtitle: Text(
-              '${formatTime(l.ts)}'
-              '${l.pkg.isNotEmpty ? ' · ${l.pkg}' : ''}'
-              '${l.script.isNotEmpty ? ' · ${l.script}' : ''}'
-              ' · ${l.level}',
-              style: const TextStyle(fontSize: 10),
-            ),
+            child: LogTile(log: l, sourceLabel: '引擎'),
           );
         },
       ),

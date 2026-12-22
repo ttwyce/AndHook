@@ -75,10 +75,10 @@ class McpProtocolTest {
         assertEquals("2025-03-26", r2.getString("protocolVersion"))
     }
 
-    @Test fun toolsListHas53ToolsWithSchemas() {
+    @Test fun toolsListHas56ToolsWithSchemas() {
         val router = newRouter()
         val tools = rpc(router, "tools/list").getJSONObject("result").getJSONArray("tools")
-        assertEquals(52, tools.length())
+        assertEquals(56, tools.length())
         val names = (0 until tools.length()).map { tools.getJSONObject(it).getString("name") }.toSet()
         for (expected in listOf(
             "server_status", "server_start", "server_stop", "embedded_status", "embedded_start", "embedded_stop",
@@ -89,6 +89,7 @@ class McpProtocolTest {
             "record_list", "record_get", "record_stats", "record_set_state", "record_delete", "record_clear", "log_list",
             "net_capture_start", "net_capture_stop", "net_list", "net_body", "config_export", "config_import",
             "record_export", "mcp_info", "diag_run",
+            "log_sessions", "log_export", "log_delete", "log_session_delete",
         )) assertTrue("missing tool $expected", expected in names)
         for (i in 0 until tools.length()) {
             val t = tools.getJSONObject(i)
@@ -255,6 +256,51 @@ class McpProtocolTest {
         assertEquals(3L, bargs.getLong("id"))
         assertEquals(10, bargs.getInt("offset"))
         assertEquals(20, bargs.getInt("length"))
+    }
+
+    @Test fun logToolsDelegateAndGuardDangerousDeletes() {
+        val router = newRouter()
+        recorded.clear()
+        val sessions = callTool(router, "log_sessions", JSONObject().put("pkg", "com.demo.one").put("limit", 20))
+        assertFalse(sessions.getBoolean("isError"))
+        val (_, sargs) = recorded.first { it.first == "logSessions" }
+        assertEquals("com.demo.one", sargs.getString("pkg"))
+        assertEquals(20, sargs.getInt("limit"))
+
+        recorded.clear()
+        val list = callTool(router, "log_list", JSONObject().put("pkg", "com.demo.one")
+            .put("sessionId", 7).put("source", "engine").put("level", "warn").put("keyword", "boom").put("beforeId", 99))
+        assertFalse(list.getBoolean("isError"))
+        val (_, largs) = recorded.first { it.first == "logList" }
+        assertEquals(7L, largs.getLong("sessionId"))
+        assertEquals("engine", largs.getString("source"))
+        assertEquals("warn", largs.getString("level"))
+        assertEquals("boom", largs.getString("keyword"))
+        assertEquals(99L, largs.getLong("beforeId"))
+
+        recorded.clear()
+        val exp = callTool(router, "log_export", JSONObject().put("pkg", "com.demo.one").put("sessionId", 7).put("format", "jsonl"))
+        assertFalse(exp.getBoolean("isError"))
+        val (_, eargs) = recorded.first { it.first == "logExport" }
+        assertFalse(eargs.getBoolean("share"))
+
+        recorded.clear()
+        val deny = callTool(router, "log_delete", JSONObject().put("pkg", "com.demo.one"))
+        assertTrue(deny.getBoolean("isError"))
+        assertEquals("CONFIRM_REQUIRED", deny.getJSONObject("structuredContent").getJSONObject("error").getString("code"))
+        assertTrue(recorded.isEmpty())
+
+        val ok = callTool(router, "log_delete", JSONObject().put("pkg", "com.demo.one").put("confirm", true))
+        assertFalse(ok.getBoolean("isError"))
+        assertTrue(recorded.any { it.first == "logDelete" })
+
+        recorded.clear()
+        val deny2 = callTool(router, "log_session_delete", JSONObject().put("pkg", "com.demo.one").put("sessionId", 3))
+        assertTrue(deny2.getBoolean("isError"))
+        assertTrue(recorded.isEmpty())
+        val ok2 = callTool(router, "log_session_delete", JSONObject().put("pkg", "com.demo.one").put("sessionId", 3).put("confirm", true))
+        assertFalse(ok2.getBoolean("isError"))
+        assertTrue(recorded.any { it.first == "logSessionDelete" })
     }
 
     @Test fun recordExportWritesFile() {

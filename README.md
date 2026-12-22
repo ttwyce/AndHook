@@ -3,7 +3,7 @@
 > Android **Frida capability manager** — config-driven Java hooks, a hot-reloadable Frida script repository, dual injection sources, persistent records, and a **built-in MCP control plane**.
 > Flutter UI · Kotlin foreground-service engine (frida-core 17.32.1 via JNI) · GitHub Actions builds.
 
-Version **v0.2.26** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
+Version **v0.2.27** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP reference: [`docs/MCP.md`](docs/MCP.md) · changes: [`CHANGELOG.md`](CHANGELOG.md)
 
 ## What it is
 
@@ -15,14 +15,14 @@ Version **v0.2.26** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 | Frida script management | ❌ (export only) | ✅ multi-script repo, templates, file/clipboard import, hot reload, logs |
 | Injection source | LSPosed framework | external frida-server (default `127.0.0.1:8848`) / built-in frida-server (`27042`, needs root) |
 | Persistence | framework scope | ✅ per-app JSON config, auto-attach, crash/exit audit records, boot autostart |
-| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **52 tools**, `http://127.0.0.1:18082/mcp` |
+| **MCP control plane** | ❌ | ✅ built-in streamable-http MCP, **56 tools**, `http://127.0.0.1:18082/mcp` |
 | UI | Kotlin + Compose | **Flutter** (Riverpod + go_router) |
 
 ## Feature map
 
 - **Home** — installed-app list with real app icons (search / only-configured / only-running; enabled apps sorted to the top), global enable switch, engine status card with **Root activation status** (su detection, authorization state, Magisk/KernelSU/APatch manager, one-tap re-check), add app by package name.
 - **Back-key guard** — system Back on the Home tab only exits after a second press within 2 seconds (first press shows “再按一次返回键退出 AndHook”); Back on 记录 / 脚本 / 设置 returns to Home instead of exiting. Sub-pages keep normal Back navigation. Toggle **返回键防误触** in Settings → Behavior (on by default) restores immediate exit when off.
-- **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / auto-attach; **注入时机** settings (auto-attach delay 0–300 s and optional process-name filter with `*` wildcard); per-script **运行状态** (运行中 / 未加载 / 加载失败 / 运行报错, PID, last error, log & record counters), one-tap **查看日志**, and log filtering by script + level (records also filterable by script).
+- **App detail** — 5 tabs: Hooks · Scripts · Extensions · Records · Logs; attach / detach / relaunch / auto-attach; **注入时机** settings (auto-attach delay 0–300 s and optional process-name filter with `*` wildcard); per-script **运行状态** (运行中 / 未加载 / 加载失败 / 运行报错, PID, last error, log & record counters), one-tap **查看日志**, and a **session-oriented Logs tab**: every attach/spawn opens a log session with PID, process, start/end time, end type (`RUNNING/EXIT/CRASH/DETACHED/SERVICE_RESTART`), scripts and level counts; legacy rows (`session_id=0`) appear in a “历史日志（未关联会话）” bucket. Logs use five normalized levels (`debug/info/warn/error/fatal`) with distinct colors, icons and badges; filter by session, script, source, level and keyword; follow new logs or pause with an unseen counter; open log detail; export the selected session or filtered/all logs as TXT or JSONL through the system share sheet; delete a session or filtered logs, or clear an app's logs (running sessions stay selectable, and `CRASH/EXIT` records are never deleted).
 - **Hook editor** — 12-field `HookConfig`, 11 hook modes, value syntax (`string/int/boolean/null/class(...)`), validation, save → auto generate JS.
 - **Script repository** — per-app scripts, built-in templates (empty / Java hook / native hook / SSL pinning), file/clipboard import, generated `__generated__.js` read-only view, hot reload, per-script enable.
 - **Script editor checks** — **语法预检** (dependency-free JS scanner for unbalanced brackets / unterminated strings, templates, comments, regex with line & column; save warns on failure with override) and **一键试跑** (temporarily loads unsaved editor code into the live target, attaches first if needed, captures console/send/runtime errors for ~0.7 s and unloads without saving).
@@ -32,7 +32,7 @@ Version **v0.2.26** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 - **DEX browser & Smali** — pure-Kotlin `classes*.dex` parser (classes / methods / fields, paging), smali text parser, one-tap "create hook" from a class/method.
 - **Network capture** — built-in OkHttp / HttpURLConnection / URL hook generator, body chunked read (256 KB cap, 500 entries), MCP `net_*` tools.
 - **Settings** — injection source, frida-server host/port, embedded server (start/stop), MCP port/LAN/token/start/stop/rotate, diagnostics, config export/import (merge | replace), device info. Optional features (boot start, MCP server, record helpers, extension switches) are **off by default**; **auto-attach is on by default but only acts on apps you explicitly enable** (and can be turned off globally). Existing installs are migrated once.
-- **In-app logs & diagnostics export** — a dedicated **软件内日志** page (home bug icon + Settings → Tools) shows engine logs and has a one-tap **一键导出并分享** button that builds a redacted diagnostics bundle (device/version, root/injection status, diagnostics, app/process matching, recent processes, engine logs, script logs and errors — **no MCP token**) and opens the Android share sheet.
+- **In-app logs & diagnostics export** — a dedicated **软件内日志** page (home bug icon + Settings → Tools) shows engine logs with the same five-level colors/badges and has a one-tap **一键导出并分享** button that builds a redacted diagnostics bundle (device/version, root/injection status, diagnostics, app/process matching, recent processes, engine logs, script logs and errors — **no MCP token**) and opens the Android share sheet.
 - **Stable release signing** — CI signs release APKs with a persistent project keystore from GitHub Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_STORE_PASSWORD`), so newer builds install directly over older ones without uninstalling.
 - **Defaults** — no auto-start / MCP / recording helpers / extension switches unless explicitly enabled; auto-attach only targets explicitly enabled apps.
 
@@ -51,7 +51,7 @@ Version **v0.2.26** · design doc: [`docs/DESIGN.md`](docs/DESIGN.md) · MCP ref
 │  ├─ ScriptManager ── scripts/<pkg>/*.js, templates, prelude       │
 │  ├─ HookSource ── JsGenerator + ExtensionJs + NetCaptureJs        │
 │  ├─ RecordSink ── records/andhook.db (SQLite) + logs              │
-│  └─ McpServer ── McpRouter → McpTools (52 tools), Bearer, 127.0.0.1│
+│  └─ McpServer ── McpRouter → McpTools (56 tools), Bearer, 127.0.0.1│
 │ FridaEngine → FridaNative (JNI) → libfrida-core.a (static, arm64) │
 └───────────────────────────────────────────────────────────────────┘
 ```
@@ -95,8 +95,8 @@ Full transport, error codes, tool schemas and examples: [`docs/MCP.md`](docs/MCP
 
 ## Tests
 
-- **Kotlin** (`android/app/src/test`, 161 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / crash & exit record builder / detach reason classification / record SQL / record query / script log / JS syntax pre-check / injection delay & process-name filter matching / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export / UID+label process matching for renamed app processes.
-- **Flutter** (`test`, 41 tests): model parsing, descriptor helpers, script import helpers, editor pre-check/test-run & app-detail status/log-filter/timing widgets, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action, DEX dump/browser pages and performance/UI regressions.
+- **Kotlin** (`android/app/src/test`, 169 JVM tests): hook value syntax / Smali / JS generation / extension JS / DEX parser / Frida compat / root commands / crash & exit record builder / detach reason classification / record SQL / record query / session log SQL & filtering / log level normalization & TXT/JSONL export / script log / JS syntax pre-check / injection delay & process-name filter matching / MCP protocol (real socket end-to-end: initialize, tools/list, tools/call, 401, 429 rate-limit, chunked, 413, bind failure) / diagnostics report redaction / engine log export / UID+label process matching for renamed app processes.
+- **Flutter** (`test`, 42 tests): model parsing, descriptor helpers, script import helpers, editor pre-check/test-run & app-detail status/log-filter/timing widgets, session log session-picker/level-filter/export widget test, HomePage widget test with a fake bridge, enabled-apps-first ordering, shared event stream identity, status-triggered reload, LogsPage export action, DEX dump/browser pages and performance/UI regressions.
 
 ## License
 

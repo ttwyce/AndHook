@@ -6,6 +6,8 @@ import com.andhook.app.core.ConfigStore
 import com.andhook.app.core.CoreException
 import com.andhook.app.core.EngineLog
 import com.andhook.app.core.EventBus
+import com.andhook.app.core.LogLevels
+import com.andhook.app.core.LogSession
 import com.andhook.app.core.RecordSink
 import com.andhook.app.core.ScriptLog
 import com.andhook.app.core.toMap
@@ -57,6 +59,9 @@ class RuntimeManager(
         val scripts = LinkedHashMap<String, Long>()
         /** script name -> last successful load timestamp (used for crash attribution). */
         val scriptLoadedAt = HashMap<String, Long>()
+        /** Local `log_sessions.id` this Frida session is attached to. */
+        var logSessionId: Long = 0L
+        var logSessionFinished: Boolean = false
     }
 
     class AppRuntime(val pkg: String) {
@@ -72,7 +77,7 @@ class RuntimeManager(
         val loadedScripts: List<String> get() = primary?.scripts?.keys?.toList() ?: emptyList()
     }
 
-    data class ScriptRef(val pkg: String, val name: String, val pid: Int)
+    data class ScriptRef(val pkg: String, val name: String, val pid: Int, val logSessionId: Long = 0L)
 
     data class Bundle(val name: String, val source: String)
 
@@ -200,17 +205,24 @@ class RuntimeManager(
 
         val state = stateOf(ref.pkg, ref.name)
         parsed.log?.let { line ->
-            engineLog.log(line.level, line.message, ref.pkg, ref.name)
-            recordSink.insertLog(ref.pkg, ref.name, line.level, line.message, now)
+            val level = LogLevels.normalize(line.level)
+            engineLog.log(level, line.message, ref.pkg, ref.name)
+            val session = runtimes[ref.pkg]?.sessions?.get(ref.pid)
+            val logSessionId = session?.logSessionId?.takeIf { it > 0 } ?: ref.logSessionId
+            val logId = recordSink.insertLog(
+                ref.pkg, ref.name, level, line.message, now,
+                sessionId = logSessionId, pid = ref.pid, source = "script",
+            )
             state.logCount += 1
             state.lastLogAt = now
-            state.lastLogLevel = line.level
+            state.lastLogLevel = level
             state.lastLogMessage = line.message.take(300)
             eventBus.emit(
                 "log",
                 mapOf(
-                    "pkg" to ref.pkg, "script" to ref.name, "level" to line.level,
-                    "payload" to line.message, "ts" to now,
+                    "id" to logId, "pkg" to ref.pkg, "sessionId" to logSessionId, "pid" to ref.pid,
+                    "script" to ref.name, "source" to "script", "level" to level,
+                    "message" to line.message, "payload" to line.message, "ts" to now,
                 ),
             )
         }
@@ -326,6 +338,7 @@ class RuntimeManager(
             .onFailure { engineLog.warn("failed to persist ${details.type} record for ${rt.pkg}: ${it.message}", rt.pkg) }
             .getOrNull()
         val recordId = saved?.id ?: 0L
+        finishExitSessionLog(session, details, recordId)
         val scriptNames = snapshots.joinToString(",") { it.name }.ifBlank { "(none)" }
         if (details.isCrash) {
             val cinfo = details.crash
@@ -367,6 +380,121 @@ class RuntimeManager(
                 "source" to details.record.extra.let { runCatching { JSONObject(it).optString("source", "") }.getOrDefault("") },
             ),
         )
+    }
+
+    // ---- session log lifecycle ------------------------------------------------
+
+    private fun openLogSession(session: SessionState) {
+        if (session.logSessionId > 0) return
+        val now = System.currentTimeMillis()
+        val procName = runCatching {
+            File("/proc/${session.pid}/cmdline").readText().replace("\u0000", " ").trim()
+        }.getOrDefault("").take(200).ifBlank { session.pkg }
+        val id = runCatching {
+            recordSink.createLogSession(session.pkg, session.pid, procName, session.sessionId, now)
+        }.onFailure { engineLog.warn("failed to create log session for ${session.pkg}: ${it.message}", session.pkg) }.getOrDefault(0L)
+        session.logSessionId = id
+        if (id <= 0) return
+        val extra = JSONObject().apply {
+            put("event", "session_start")
+            put("fridaSessionId", session.sessionId)
+            put("processName", procName)
+        }.toString()
+        writeSessionLog(session, LogLevels.INFO, "会话已建立 · PID ${session.pid} · $procName", extra)
+    }
+
+    private fun writeSessionLog(
+        session: SessionState,
+        level: String,
+        message: String,
+        extra: String = "",
+        source: String = "session",
+    ) {
+        if (session.logSessionId <= 0 || session.logSessionFinished) return
+        val now = System.currentTimeMillis()
+        val lv = LogLevels.normalize(level)
+        runCatching {
+            val id = recordSink.insertLog(
+                session.pkg, "", lv, message, now,
+                sessionId = session.logSessionId, pid = session.pid, source = source, extra = extra,
+            )
+            eventBus.emit(
+                "log",
+                mapOf(
+                    "id" to id, "pkg" to session.pkg, "sessionId" to session.logSessionId, "pid" to session.pid,
+                    "script" to "", "source" to source, "level" to lv,
+                    "message" to message, "payload" to message, "ts" to now,
+                ),
+            )
+        }
+    }
+
+    private fun syncLogSessionScripts(session: SessionState) {
+        if (session.logSessionId <= 0) return
+        runCatching { recordSink.updateLogSessionScripts(session.logSessionId, session.scripts.keys.toList()) }
+    }
+
+    private fun finishSessionLog(
+        session: SessionState,
+        endType: String,
+        endReason: String,
+        crashRecordId: Long = 0L,
+        level: String = LogLevels.INFO,
+        message: String = "",
+        extra: String = "",
+    ) {
+        if (session.logSessionFinished) return
+        session.logSessionFinished = true
+        if (session.logSessionId <= 0) return
+        val now = System.currentTimeMillis()
+        val msg = message.ifBlank { "会话已结束：$endType" + if (endReason.isNotBlank()) " · $endReason" else "" }
+        val lv = LogLevels.normalize(level)
+        runCatching {
+            val id = recordSink.insertLog(
+                session.pkg, "", lv, msg, now,
+                sessionId = session.logSessionId, pid = session.pid, source = "session", extra = extra,
+            )
+            eventBus.emit(
+                "log",
+                mapOf(
+                    "id" to id, "pkg" to session.pkg, "sessionId" to session.logSessionId, "pid" to session.pid,
+                    "script" to "", "source" to "session", "level" to lv,
+                    "message" to msg, "payload" to msg, "ts" to now,
+                ),
+            )
+            recordSink.finishLogSession(session.logSessionId, endType, endReason, now, crashRecordId)
+        }.onFailure { engineLog.warn("failed to finish log session ${session.logSessionId}: ${it.message}", session.pkg) }
+    }
+
+    private fun finishExitSessionLog(session: SessionState, details: SessionExit.ExitDetails, crashRecordId: Long) {
+        val endType = when {
+            details.isCrash -> LogSession.END_CRASH
+            details.reasonName == "process_gone" || details.reasonName == "process_terminated" -> LogSession.END_EXIT
+            else -> LogSession.END_DETACHED
+        }
+        val endReason = if (details.isCrash) {
+            details.crash.summary.take(300).ifBlank { details.reasonName }
+        } else {
+            details.reasonName
+        }
+        val level = if (details.isCrash) LogLevels.ERROR else LogLevels.WARN
+        val message = when (endType) {
+            LogSession.END_CRASH -> "会话结束：目标进程崩溃 · ${details.crash.summary.ifBlank { details.reasonName }}"
+            LogSession.END_EXIT -> "会话结束：目标进程退出（${details.reasonName}）"
+            else -> "会话结束：${details.reasonName}"
+        }
+        val extra = JSONObject().apply {
+            put("event", "session_end")
+            put("type", endType)
+            put("reasonName", details.reasonName)
+            put("crashRecordId", crashRecordId)
+            if (details.isCrash) {
+                put("crashSummary", details.crash.summary)
+                if (details.crash.pid > 0) put("crashPid", details.crash.pid)
+                if (details.crash.processName.isNotBlank()) put("crashProcessName", details.crash.processName)
+            }
+        }.toString()
+        finishSessionLog(session, endType, endReason, crashRecordId, level, message, extra)
     }
 
     /** Best-effort logcat crash buffer snapshot; failures/timeouts never affect detach handling. */
@@ -466,6 +594,7 @@ class RuntimeManager(
                 // makes dex dump/UI attach to a process with no ART/Java VM.
                 if (pid == preferredPid) rt.mainPid = pid
                 sessionIndex[sessionId] = pkg
+                openLogSession(session)
                 val failures = loadScripts(rt, session, null)
                 if (failures > 0 && session.scripts.isEmpty() && hasBundles(pkg)) {
                     throw CoreException("SCRIPT_LOAD_FAILED", "全部脚本加载失败", "查看记录中心的 ERROR 记录了解脚本报错")
@@ -474,7 +603,7 @@ class RuntimeManager(
             } catch (t: Throwable) {
                 val msg = (t as? CoreException)?.message ?: t.message ?: "attach failed"
                 lastError = msg
-                if (sessionId >= 0) cleanupSession(rt, sessionId, detachNative = true)
+                if (sessionId >= 0) cleanupSession(rt, sessionId, detachNative = true, endReason = msg.take(200))
                 if (isFrozenError(msg)) {
                     frozenSkipped++
                     val key = "$pkg:$pid"
@@ -557,12 +686,20 @@ class RuntimeManager(
                     stateOf(pkg, name).loadedPids.remove(session.pid)
                 }
                 session.scripts.clear()
+                session.scriptLoadedAt.clear()
                 runCatching { engine.dropSession(session.sessionId) }
+                finishSessionLog(
+                    session, LogSession.END_DETACHED, reason, level = LogLevels.INFO,
+                    message = "会话已断开：$reason",
+                    extra = JSONObject().put("event", "session_end").put("type", LogSession.END_DETACHED).put("reason", reason).toString(),
+                )
             }
             rt.sessions.clear()
             rt.mainPid = 0
         } else {
-            for (sid in rt.sessions.values.map { it.sessionId }.toList()) cleanupSession(rt, sid, detachNative = true)
+            for (sid in rt.sessions.values.map { it.sessionId }.toList()) {
+                cleanupSession(rt, sid, detachNative = true, endReason = reason)
+            }
         }
         runtimes.remove(pkg)
         backoffs.remove(pkg)
@@ -581,7 +718,7 @@ class RuntimeManager(
             rt, session, REASON_PROCESS_TERMINATED, "{}", SessionExit.SOURCE_WATCHER_PROCESS_GONE,
             captureLogcat = true,
         )
-        cleanupSession(rt, sessionId, detachNative = true)
+        cleanupSession(rt, sessionId, detachNative = true, endType = null)
         engineLog.warn("pruned dead session: $pkg pid=${session.pid} ($reason)", pkg)
         emitExitEvent(pkg, session.pid, REASON_PROCESS_TERMINATED, exit)
         if (rt.sessions.isEmpty()) rt.lastError = "目标进程已退出"
@@ -608,14 +745,25 @@ class RuntimeManager(
     /** Called after the frida-server connection is re-established: old sessions are gone. */
     @Synchronized
     fun resetSessions(reason: String) {
+        val serviceStop = reason.contains("service stopped") || reason.contains("已停止")
+        val endType = if (serviceStop) LogSession.END_SERVICE_RESTART else LogSession.END_DETACHED
         for (rt in runtimes.values) {
             for (sid in rt.sessions.values.map { it.sessionId }.toList()) {
                 sessionIndex.remove(sid)
                 val s = rt.sessions.values.firstOrNull { it.sessionId == sid }
+                if (s != null) {
+                    finishSessionLog(
+                        s, endType, reason.ifBlank { "connection_reset" },
+                        level = LogLevels.WARN,
+                        message = "会话结束：${if (serviceStop) "服务停止" else "连接重置"}" + if (reason.isNotBlank()) "（$reason）" else "",
+                        extra = JSONObject().put("event", "session_end").put("type", endType)
+                            .put("reason", reason.ifBlank { "connection_reset" }).toString(),
+                    )
+                }
                 s?.scripts?.forEach { (name, scriptId) ->
                     scriptIndex.remove(scriptId)
                     runCatching { engine.destroyScript(scriptId) }
-                    stateOf(rt.pkg, name).loadedPids.remove(s.pid)
+                    stateOf(rt.pkg, name).loadedPids.remove(s?.pid ?: 0)
                 }
                 rt.sessions.remove(s?.pid)
                 runCatching { engine.detach(sid) }
@@ -630,12 +778,25 @@ class RuntimeManager(
         publishStateSnapshots()
     }
 
-    private fun cleanupSession(rt: AppRuntime, sessionId: Long, detachNative: Boolean) {
+    private fun cleanupSession(
+        rt: AppRuntime,
+        sessionId: Long,
+        detachNative: Boolean,
+        endType: String? = LogSession.END_DETACHED,
+        endReason: String = "manual_detach",
+    ) {
         sessionIndex.remove(sessionId)
         val session = rt.sessions.values.firstOrNull { it.sessionId == sessionId }
         if (session == null) {
             if (detachNative) runCatching { engine.detach(sessionId) }
             return
+        }
+        if (endType != null) {
+            finishSessionLog(
+                session, endType, endReason, level = LogLevels.INFO,
+                message = "会话已断开：$endReason",
+                extra = JSONObject().put("event", "session_end").put("type", endType).put("reason", endReason).toString(),
+            )
         }
         for ((name, sid) in session.scripts) {
             scriptIndex.remove(sid)
@@ -658,7 +819,7 @@ class RuntimeManager(
             rt, session, REASON_CONNECTION_TERMINATED, "{}", SessionExit.SOURCE_WATCHER_SESSION_DEAD,
             captureLogcat = false,
         )
-        cleanupSession(rt, session.sessionId, detachNative = true)
+        cleanupSession(rt, session.sessionId, detachNative = true, endType = null)
         engineLog.warn("pruned dead session: ${rt.pkg} pid=${session.pid} ($detail)", rt.pkg)
         emitExitEvent(rt.pkg, session.pid, REASON_CONNECTION_TERMINATED, exit)
         if (rt.sessions.isEmpty()) rt.lastError = errorText
@@ -730,12 +891,16 @@ class RuntimeManager(
                 val sid = engine.loadScript(session.sessionId, b.source, b.name)
                 session.scripts[b.name] = sid
                 session.scriptLoadedAt[b.name] = now
-                scriptIndex[sid] = ScriptRef(rt.pkg, b.name, session.pid)
+                scriptIndex[sid] = ScriptRef(rt.pkg, b.name, session.pid, session.logSessionId)
                 val st = stateOf(rt.pkg, b.name)
                 st.loadedPids.add(session.pid)
                 st.lastLoadedAt = now
                 st.lastError = ""
                 st.lastErrorAt = 0L
+                writeSessionLog(
+                    session, LogLevels.INFO, "脚本已加载：${b.name}",
+                    JSONObject().put("event", "script_loaded").put("script", b.name).toString(),
+                )
             } catch (t: Throwable) {
                 val raw = t.message ?: "script load failed"
                 val msg = raw.take(600)
@@ -749,6 +914,10 @@ class RuntimeManager(
                 }
                 failures++
                 engineLog.warn("script ${b.name} failed to load for ${rt.pkg}: $msg", rt.pkg, b.name)
+                writeSessionLog(
+                    session, LogLevels.ERROR, "脚本加载失败：${b.name} · $msg",
+                    JSONObject().put("event", "script_load_failed").put("script", b.name).put("error", msg).toString(),
+                )
                 // A failed script left enabled would be retried on every reload and
                 // can stall the whole script pipeline (e.g. repeated 5s load timeouts).
                 val autoDisabled = b.name != ScriptNames.GENERATED && runCatching {
@@ -775,8 +944,13 @@ class RuntimeManager(
                     stateOf(rt.pkg, name).loadedPids.remove(session.pid)
                 }
                 session.scriptLoadedAt.remove(name)
+                writeSessionLog(
+                    session, LogLevels.DEBUG, "脚本已卸载：$name",
+                    JSONObject().put("event", "script_unloaded").put("script", name).toString(),
+                )
             }
         }
+        syncLogSessionScripts(session)
         return failures
     }
 
@@ -844,7 +1018,12 @@ class RuntimeManager(
                 }
                 session.scriptLoadedAt.remove(name)
                 stateOf(pkg, name).loadedPids.remove(session.pid)
+                writeSessionLog(
+                    session, LogLevels.DEBUG, "脚本已卸载：$name",
+                    JSONObject().put("event", "script_unloaded").put("script", name).toString(),
+                )
             }
+            syncLogSessionScripts(session)
         }
         notifyChanged()
     }
@@ -860,6 +1039,11 @@ class RuntimeManager(
             }
             session.scriptLoadedAt.remove(name)
             stateOf(pkg, name).loadedPids.remove(session.pid)
+            writeSessionLog(
+                session, LogLevels.DEBUG, "脚本已卸载：$name",
+                JSONObject().put("event", "script_unloaded").put("script", name).toString(),
+            )
+            syncLogSessionScripts(session)
         }
         stateOf(pkg, name).lastError = ""
         stateOf(pkg, name).lastErrorAt = 0L
@@ -936,6 +1120,7 @@ class RuntimeManager(
             rt.sessions[pid] = session
             rt.mainPid = pid
             sessionIndex[sid] = pkg
+            openLogSession(session)
             val failures = loadScripts(rt, session, null)
             if (failures > 0 && session.scripts.isEmpty() && hasBundles(pkg)) {
                 error = "全部脚本加载失败"
@@ -951,7 +1136,7 @@ class RuntimeManager(
             if (error == null) error = "resume failed: ${t.message ?: "unknown"}"
         }
         if (error != null) {
-            if (sid >= 0) cleanupSession(rt, sid, detachNative = true)
+            if (sid >= 0) cleanupSession(rt, sid, detachNative = true, endReason = error.take(200))
             rt.lastError = error
             engineLog.error("spawn attach $pkg pid=$pid failed: $error", pkg)
             notifyChanged()

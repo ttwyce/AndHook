@@ -114,17 +114,62 @@ class RecordQueryTest {
             pkg = "com.demo.app", script = "a.js", level = "error", since = 100L, beforeId = 15400L, limit = 3,
         )
         assertEquals(
-            "SELECT id, ts, pkg, script, level, message FROM logs WHERE pkg = ? AND script = ? AND level = ? AND ts >= ? AND id < ? ORDER BY id DESC LIMIT ?",
+            "SELECT ${RecordSql.LOG_COLUMNS} FROM logs WHERE pkg = ? AND script = ? AND level = ? AND ts >= ? AND id < ? ORDER BY id DESC LIMIT ?",
             q.sql,
         )
         assertEquals(listOf("com.demo.app", "a.js", "error", "100", "15400", "3"), q.args)
 
         val noCursor = RecordSql.logsQuery(limit = 20)
-        assertEquals("SELECT id, ts, pkg, script, level, message FROM logs WHERE 1=1 ORDER BY id DESC LIMIT ?", noCursor.sql)
+        assertEquals("SELECT ${RecordSql.LOG_COLUMNS} FROM logs WHERE 1=1 ORDER BY id DESC LIMIT ?", noCursor.sql)
         assertEquals(listOf("20"), noCursor.args)
 
         val clamped = RecordSql.logsQuery(pkg = "com.a", beforeId = 5L, limit = 99999)
         assertEquals(listOf("com.a", "5", "1000"), clamped.args)
+    }
+
+    @Test
+    fun logsFiltersSessionsCountsAndExports() {
+        val w = RecordSql.logFilterWhere(
+            pkg = "com.a", sessionId = 0L, script = "ssl.js", source = " ENGINE ",
+            level = "critical", keyword = "50%_x", since = 200L, beforeId = 9L,
+        )
+        assertEquals(
+            "pkg = ? AND session_id = ? AND script = ? AND source = ? AND level = ? AND (message LIKE ? ESCAPE '\\' OR script LIKE ? ESCAPE '\\' OR extra LIKE ? ESCAPE '\\') AND ts >= ? AND id < ?",
+            w.sql,
+        )
+        assertEquals(
+            listOf("com.a", "0", "ssl.js", "engine", "fatal", "%50\\%\\_x%", "%50\\%\\_x%", "%50\\%\\_x%", "200", "9"),
+            w.args,
+        )
+        // count ignores the beforeId cursor so UI can show total in the filter scope
+        val count = RecordSql.logsCount(pkg = "com.a", sessionId = 5L, level = "warning", beforeId = 9L)
+        assertEquals("SELECT COUNT(*) FROM logs WHERE pkg = ? AND session_id = ? AND level = ?", count.sql)
+        assertEquals(listOf("com.a", "5", "warn"), count.args)
+
+        val exp = RecordSql.logsExportQuery(pkg = "com.a", sessionId = 5L, limit = 999999)
+        assertTrue(exp.sql.startsWith("SELECT ${RecordSql.LOG_COLUMNS} FROM logs WHERE pkg = ? AND session_id = ? ORDER BY id ASC LIMIT ?"))
+        assertEquals(100000, exp.args.last().toInt())
+
+        val legacy = RecordSql.legacyLogStats("com.a")
+        assertTrue(legacy.sql.contains("session_id = 0"))
+        assertEquals(listOf("com.a"), legacy.args)
+
+        val sessions = RecordSql.logSessionsQuery("com.a", limit = 20, offset = 5)
+        assertTrue(sessions.sql.contains("FROM log_sessions s LEFT JOIN logs l ON l.session_id = s.id AND l.pkg = s.pkg"))
+        assertTrue(sessions.sql.contains("ORDER BY CASE WHEN s.end_type = 'RUNNING' THEN 0 ELSE 1 END"))
+        assertEquals(listOf("com.a", "20", "5"), sessions.args)
+
+        val delSession = RecordSql.deleteLogsForSession("com.a", 7L)
+        assertEquals("DELETE FROM logs WHERE pkg = ? AND session_id = ?", delSession.sql)
+        val delIds = RecordSql.logsDeleteIds("com.a", listOf(3L, 4L))
+        assertEquals("DELETE FROM logs WHERE pkg = ? AND id IN (?,?)", delIds.sql)
+        assertEquals(listOf("com.a", "3", "4"), delIds.args)
+
+        val finish = RecordSql.finishSession(7L, "CRASH", "signal", 123L, 4L)
+        assertTrue(finish.sql.contains("WHERE id = ? AND end_type = 'RUNNING'"))
+        assertEquals(listOf("123", "CRASH", "signal", "4", "7"), finish.args)
+        assertEquals("UPDATE log_sessions SET ended_at = ?, end_type = 'SERVICE_RESTART', end_reason = 'service_restart' WHERE end_type = 'RUNNING'",
+            RecordSql.recoverRunningSessions(123L).sql)
     }
 
     @Test
